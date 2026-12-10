@@ -31,7 +31,7 @@ TRM entries without `0x` are decimal. ICSSM's exact set (SPRUJB6B Table 7-35) is
 |---|---|
 | MAC, CRC | 0, 1 |
 | SPAD banks 0–2 | 10, 11, 12 |
-| RX L2, TX L2 | 20, 21, 40 (RX L2 20/21 modelled on PRU0/1, see below) |
+| RX L2, TX L2 | 20, 21, 40 (RX L2 20/21 and TX L2 40 modelled on PRU0/1, see below) |
 | XFR2VBUS | 0x60–0x63 |
 
 ICSSG adds these IDs (SPRUIM2J Table 6-60, pp.572–573):
@@ -102,8 +102,8 @@ this change. In particular C10 is unchanged pending AM263x silicon evidence.
 fallback on PRU0 and PRU1 of any target: they are the two RX L2 banks of the
 MII_RT receive model (`mii_rt/`, SPRUIM2J 6.4.11.2.3.7, SPRUJB6 7.3.10.2.3.7).
 They record nothing in `unsupported_xfr` and strict mode accepts them. RTU
-cores on ICSSG do not get the banks. TX L2 (ID 40) and the RX classifier (ID 22)
-remain on the fallback.
+cores on ICSSG do not get the banks. The RX classifier (ID 22) remains on the
+fallback; TX L2 (ID 40) is modelled, see the TX section below.
 
 The receive model covers the R31 RX interface and RX L1 FIFO, the RX L2 banks
 with status / IET meta data, CRC32 and RX_ERR handling, frame-size and
@@ -113,7 +113,7 @@ driven from the host with `sim.mii_rt.port(n).inject_frame(...)` and publishes
 RX_SOF / RX_SFD / RX_CRC / RX_EOF / RX_ERR / RX_OVERFLOW through
 `sim.intc.raise_event`. Each receiver reads the wire up to its own core's time.
 Resetting one core keeps the queued frames; `hard_reset` drops them.
-Not modelled: TX, auto-forwarding, ERROR_NIBBLE,
+Not modelled on the receive side: ERROR_NIBBLE,
 RX_ERR32, the SFD/ERR raw modes and the RX classifier. R31 is routed to the
 receiver only while `GPCFG` PRU_GP_MUX_SEL is 2h (MII). `RX_BYTE_SWAP0/1`
 swaps the byte pair in R31 and in the RX L2 banks (Table 6-145); the L2 mapping
@@ -123,3 +123,71 @@ register layout is used for both families. That is unverified for `ICSS_G_CFG`
 on ICSSM: offset 0 of the `0x33000` window sits in the ICSSM hardware queue
 block, so treat `ICSS_G_CFG` (RX L2 IET mode and TX L1 enable) as ICSSG-only
 until ICSSM silicon evidence exists.
+
+## TX L2 (ID 40), TX L1 and the direct connection are modelled
+
+`XOUT` to ID 40 on PRU0 and PRU1 of any target feeds the TX L2 FIFO of the MII
+transmit port that `MII_RT_TXCFG0/1.TX_MUX_SEL` assigns to that PRU (reset:
+PRU1 -> TX0, PRU0 -> TX1; SPRUIM2J 6.4.11.2.6.3.2). `XIN` of R19 returns the
+TX L2 status (bytes sent, L2 occupancy in R19[22:16]; Tables 6-138 / 6-140). The
+model is in `mii_rt/tx_path.py` and `mii_rt/tx_l2.py` (SPRUIM2J 6.4.11.2.4,
+SPRUJB6 7.3.10.2.4):
+
+* TX L2 (64 B, `ICSS_G_CFG.TX_L2_EN`) and TX L1 (40 B, preamble included) FIFOs,
+  R30 + R31 `TX_PUSH8/16` (with TX mask and `TX_BYTE_SWAP`) or 32-bit pushes on
+  R30 writes (`TX_32_MODE_EN`), `TX_EOF`, `TX_CRC_HIGH/LOW` (CRC32 insertion),
+  `TX_ERROR_NIBBLE`, `TX_CRC_ERR`, `TX_RESET`, `TX_AUTO_PREAMBLE`, the
+  `MII_RT_TXCFG0/1`, `TX_IPG0/1`, `TX_CRC0/1` and `TX_FIFO_LEVEL0/1` registers,
+  TX start delay (RX_DV to TX_EN) and IPG timing at 10/100/1000 Mbit/s, the
+  R31 bit 16 `TX_EOF` flag (RX_DATA_RDY_MODE_DIS = 1).
+* Direct connection (`PRE_TX_AUTO_SEQUENCE`): the four legal RX -> TX
+  configurations, preamble pass-through (`RX_AUTO_FWD_PRE`) or generation
+  (`TX_AUTO_PREAMBLE`), RX_ERR truncation, TX overflow/underflow.
+* Events: PORT0/PORT1 TX underflow (39 / 51) and overflow (40 / 52) through
+  `sim.intc.raise_event`.
+* Wire capture: `sim.mii_rt.tx[n].frames` holds `TxFrame` objects (start/end
+  time in ns, per-byte start times, preamble + SFD + data + FCS, `fcs_good`,
+  `underflow`, `aborted`, `error_nibble`, `crc_err_byte`, `rx_err`);
+  `sim.mii_rt.tx_sinks.append(callable)` is called for every finished frame.
+* Time: a transmit wire runs up to the time of the PRU that feeds it (the other
+  PRU drives it once that one has halted). A reset of that PRU clears the
+  transmit state; UI step-back restores it (frame callbacks that already ran
+  are not undone). The direct connection takes bytes and EOF only from the RX
+  port that gave the SOF; if `RX_MUX_SEL` moves away mid-frame, the forwarded
+  frame is truncated (it underflows once TX L1 is empty) and the connection
+  closes at the unseen EOF, so the next frame is not joined to it.
+* Interpretations of the TRM, none checked on silicon:
+  * R31 `TX_EOF` also sets when a frame underflows or a `TX_ENABLE` clear cuts
+    it. SPRUIM2J Table 6-129 ties the flag to TX_EN falling; it does not name
+    these two cases.
+  * Both cases drop what is left of that frame in TX L1 / L2, up to its
+    `TX_EOF`, and close it, so the next data starts a new frame (the TRM says
+    this for `TX_RESET` only, 6.4.11.2.4). Frames queued behind that `TX_EOF`
+    stay. A forwarded frame is not taken up again.
+  * With no frame open, `TX_CRC_HIGH/LOW`, `TX_ERROR_NIBBLE` and `TX_EOF` do
+    nothing. Data pushed after an underflow starts a new frame, also when the
+    firmware meant it as the rest of the old one.
+  * A `TX_ENABLE` clear before TX_EN has risen cuts nothing: the queued bytes
+    stay and are sent after the next enable. The direct connection also keeps
+    filling TX L1 while `TX_ENABLE` is clear, so more than 40 bytes overflow.
+  * The direct connection looks at `RX_ENABLE` at SOF only, like the receive
+    path: a frame in progress is forwarded to its end.
+  * After an `RX_MUX_SEL` change, if the new port's frame starts while the old
+    port's truncated frame is still open in TX L1 (not underflowed, old EOF not
+    reached), the two are joined into one bad frame.
+* Not modelled (reported through `sim.mii_rt.diagnostics`, and as
+  `MiiRtUnsupportedError` under `strict_unsupported_xfr`): TX L2 tag insertion,
+  VLAN removal, `EXP_FRAME`, `EOF_MCRC_REQ` and TX preemption/IET (R18), the
+  `TX_EN_MODE` IEP compare gate, `PRE_TX_AUTO_ESC_ERR`. Switching `TX_MUX_SEL`
+  or `PRE_TX_AUTO_SEQUENCE` while a frame is being sent, forwarded or composed
+  always raises `MiiRtUnsupportedError` (SPRUIM2J 6.4.11.2.6.3.2: the select
+  lines are expected not to change during a frame).
+* Divergences the TRM text does not settle: the `TX_CRC0/1` bit layout (the model
+  stores the FCS as the little-endian word of its four wire bytes),
+  `TX_FIFO_LEVEL0/1` (model: nibbles of L2 + L1), the 32/64-byte L2 watermark
+  events (task-manager sources, not routed), the partial-mask data source for
+  `TX_BYTE_SWAP` = 1 with `PUSH8`.
+
+R30 and R31 belong to the MII_RT only while `GPCFG` PRU_GP_MUX_SEL is 2h (MII);
+in that mode R30[25] is the TX mask, so it no longer enables the sigma-delta
+filter.

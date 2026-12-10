@@ -151,3 +151,84 @@ EVENT_PRU_STRIDE = 12
 def event_number(base_event: int, pru: int) -> int:
     """System event for PRU *pru* (0 or 1): PRU1's block is 12 events higher."""
     return base_event + EVENT_PRU_STRIDE * pru
+
+
+# =========================================================================
+# TX half (TI pru-simulator #125, part 2)
+# =========================================================================
+
+# ---- MII_RT_CFG TX registers (SPRUIM2J 14.3.6.1.27 register summary) --------
+# MII_RT_TXCFG0 offset 10h (Table 14-11299), TXCFG1 14h (Table 14-11302),
+# MII_RT_TX_CRC0 20h (Table 14-11305), TX_CRC1 24h (Table 14-11308),
+# MII_RT_TX_IPG0 30h (Table 14-11311), TX_IPG1 34h (Table 14-11314),
+# MII_RT_TX_FIFO_LEVEL0 68h (Tables 14-11347, 14-11349), LEVEL1 6Ch (Table 14-11350).
+TXCFG_OFFSET = (0x10, 0x14)
+TX_CRC_OFFSET = (0x20, 0x24)
+TX_IPG_OFFSET = (0x30, 0x34)
+TX_FIFO_LEVEL_OFFSET = (0x68, 0x6C)
+
+# MII_RT_TXCFGn fields (Table 14-11301 / 14-11304).
+TXCFG_TX_ENABLE = 1 << 0           # frame starts once IPG + start delay expired
+TXCFG_TX_AUTO_PREAMBLE = 1 << 1    # TX FIFO inserts the preamble on first write
+TXCFG_TX_EN_MODE = 1 << 2          # TX_ENABLE self-clear + IEP CMP gating (not modelled)
+TXCFG_TX_BYTE_SWAP = 1 << 3
+TXCFG_TX_MUX_SEL = 1 << 8          # 0: PRU0 feeds this TX port, 1: PRU1
+TXCFG_PRE_TX_AUTO_SEQUENCE = 1 << 9    # RX L1 -> TX L1 direct connection
+TXCFG_PRE_TX_AUTO_ESC_ERR = 1 << 10    # ESC error handling table (not modelled)
+TXCFG_TX_32_MODE_EN = 1 << 11
+TXCFG_TX_IPG_WIRE_CLK_EN = 1 << 12
+TXCFG_START_DELAY_SHIFT = 16       # TX_START_DELAY [25:16], reset 40h
+TXCFG_START_DELAY_MASK = 0x3FF
+TXCFG_CLK_DELAY_SHIFT = 28         # TX_CLK_DELAY [30:28], reset 0h (analog skew only)
+TXCFG_MASK = (0xF | (0x1F << 8) | (0x3FF << 16) | (0x7 << 28))
+# Reset: TX_START_DELAY 40h; TX_MUX_SEL0 resets 1h (PRU1 -> TX0), TX_MUX_SEL1
+# resets 0h (PRU0 -> TX1) (Table 14-11301 bit 8 text).
+TXCFG_RESET = (0x40 << 16 | TXCFG_TX_MUX_SEL, 0x40 << 16)
+
+# MII_RT_TX_IPGn [15:0], reset 28h (Table 14-11313 / 14-11316).
+TX_IPG_RESET = 0x28
+TX_IPG_MASK = 0xFFFF
+
+# MII_G_RT_ICSS_G_CFG (Table 14-11357): bit 1 TX_L2_EN, bit 0 TX_L1_EN.
+G_CFG_TX_L1_EN = 1 << 0
+G_CFG_TX_L2_EN = 1 << 1
+
+# ---- R31 command write mode, TX bits (SPRUIM2J Table 6-144) ----------------
+CMD_TX_PUSH8 = 1 << 24
+CMD_TX_PUSH16 = 1 << 25
+CMD_TX_CRC_LOW = 1 << 26
+CMD_TX_CRC_HIGH = 1 << 27
+CMD_TX_ERROR_NIBBLE = 1 << 28
+CMD_TX_EOF = 1 << 29
+CMD_TX_RESET = 1 << 30
+CMD_TX_CRC_ERR = 1 << 31
+TX_CMD_MASK = 0xFF000000
+
+# ---- TX L2 FIFO (XFR ID 40), Tables 6-138 .. 6-140 ---------------------------
+TX_L2_ID = 40
+TX_L2_DATA_REG = 2                 # R2..R17: 1..64 bytes, LSB packed, XOUT only
+TX_L2_DATA_MAX = 64
+TX_L2_CTRL_REG = 18                # Table 6-139 (write only)
+TX_L2_STATUS_REG = 19              # Table 6-140
+TX_L2_CTRL_TAG_MODE = 0x3          # R18[1:0]
+TX_L2_CTRL_VLAN_REMOVAL = 1 << 2   # R18[2]
+TX_L2_CTRL_EXP_FRAME = 1 << 4      # R18[4]
+TX_L2_CTRL_EOF_MCRC_REQ = 1 << 7   # R18[7]
+TX_L2_STATUS_COUNT_MASK = 0xFFF    # R19[11:0] TXL2ByteSentCount
+TX_L2_STATUS_OCC_SHIFT = 16        # R19[22:16] TXL2Occ, 64h = full
+TX_L2_FIFO_BYTES = 64              # 6.4.11.2.4 / 6.4.11.2.4.1.1.1
+TX_L1_FIFO_BYTES = 40              # 6.4.11.2.4: 40 bytes including preamble
+
+# ---- INTC system events (SPRUIM2J Table 6-113, SPRUJB6 Table 7-67) -----------
+# PORT0_TX_UNDERFLOW 39, PORT0_TX_OVERFLOW 40, PORT1_TX_UNDERFLOW 51,
+# PORT1_TX_OVERFLOW 52.
+EVENT_TX_UNDERFLOW = (39, 51)
+EVENT_TX_OVERFLOW = (40, 52)
+
+# ---- Wire format -------------------------------------------------------------
+PREAMBLE_BYTE = 0x55               # IEEE 802.3 22.2.2.x preamble octet
+SFD_BYTE = 0xD5
+PREAMBLE_COUNT = 7
+TX_CRC_ERR_BYTE = 0xA5             # Table 6-144 bit 31: byte added to break a valid FCS
+# TX_CRC0/1 are only valid 6 clocks after TX_CRC_HIGH (Table 14-11307).
+TX_CRC_VALID_CYCLES = 6

@@ -580,6 +580,175 @@ def test_tx_eof_flag_stays_clear_when_tx_reset_aborts_a_frame(sim_config, target
     H.run(core, 3000)
     assert not H.r31(core) & H.DATA_RDY
 
+
+# 6.4.11.2.4: "Any new data written in the transmit FIFO results in a new frame
+# being composed".  Table 6-129 lets firmware load it once TX_EOF = 1.  The
+# model applies the same after an underflow and a TX_ENABLE-clear abort.
+
+def cut_frame(sim, core, cause, n=20):
+    """Start an *n*-byte frame on TX1 and cut it by *cause* before its TX_EOF."""
+    T.push(core, body(n))
+    if cause == "underflow":
+        H.run(core, 3000)
+        assert sim.mii_rt.tx[1].frames[0].underflow
+    else:
+        H.run(core, 400)                                  # on the wire
+        txcfg = H.read_word(sim, H.MII_RT_CFG + T.TXCFG[1])
+        H.write_word(sim, H.MII_RT_CFG + T.TXCFG[1], txcfg & ~T.TX_ENABLE)
+        assert sim.mii_rt.tx[1].frames[0].aborted
+        assert T.fifo_bytes(sim, 1) == 0                  # leftovers dropped
+        H.write_word(sim, H.MII_RT_CFG + T.TXCFG[1], txcfg)
+    assert H.r31(core) & H.DATA_RDY
+
+
+@pytest.mark.parametrize("target", H.TARGETS)
+@pytest.mark.parametrize("cause", ["underflow", "disable"])
+def test_frame_loaded_after_a_cut_frame_is_whole(sim_config, target, cause):
+    sim, core = make_eof(sim_config, target)
+    cut_frame(sim, core, cause)
+    data = body(30, 5)
+    send_r30(sim, core, data, 1)
+    f = wait_idle(sim, core, 1, 2)[1]
+    assert f.wire == T.PRE + data + T.fcs(data) and f.fcs_good
+
+
+@pytest.mark.parametrize("target", H.TARGETS)
+@pytest.mark.parametrize("cause", ["underflow", "disable"])
+def test_late_eof_commands_after_a_cut_frame_send_nothing(sim_config, target, cause):
+    sim, core = make_eof(sim_config, target)
+    cut_frame(sim, core, cause)
+    T.finish(core, T.CRC_HIGH | T.CRC_LOW | T.ERR_NIBBLE | T.TX_EOF)
+    H.run(core, 3000)
+    assert len(sim.mii_rt.tx[1].frames) == 1 and T.fifo_bytes(sim, 1) == 0
+    assert H.r31(core) & H.DATA_RDY
+    data = body(30, 5)
+    send_r30(sim, core, data, 1)
+    f = wait_idle(sim, core, 1, 2)[1]
+    assert f.wire == T.PRE + data + T.fcs(data) and not f.error_nibble
+
+
+@pytest.mark.parametrize("l2", [False, True])
+def test_frame_queued_behind_a_disabled_one_is_kept(sim_config, l2):
+    # Only the cut frame's bytes go, up to its TX_EOF, wherever they wait.
+    sim, core = T.make_tx(sim_config, l2=l2)
+    first, second = body(60), body(20, 5)
+    if l2:
+        for data in (first, second):
+            T.l2_push(core, data)
+            T.finish(core)
+    else:
+        T.push(core, first[:12])
+        T.finish(core, T.TX_EOF)
+        T.push(core, second[:8])
+        T.finish(core, T.TX_EOF)
+    H.run(core, 200)                                      # inside the first frame
+    txcfg = H.read_word(sim, H.MII_RT_CFG + T.TXCFG[1])
+    H.write_word(sim, H.MII_RT_CFG + T.TXCFG[1], txcfg & ~T.TX_ENABLE)
+    assert sim.mii_rt.tx[1].frames[0].aborted
+    H.write_word(sim, H.MII_RT_CFG + T.TXCFG[1], txcfg)
+    f = wait_idle(sim, core, 1, 2)[1]
+    if l2:
+        assert f.wire == T.PRE + second + T.fcs(second)
+    else:
+        assert f.wire == T.PRE + second[:8]
+    assert T.fifo_bytes(sim, 1) == 0
+
+
+@pytest.mark.parametrize("target", H.TARGETS)
+@pytest.mark.parametrize("cause", ["underflow", "disable"])
+def test_cut_forwarded_frame_is_not_taken_up_again(sim_config, target, cause):
+    sim, core = T.make_fwd(sim_config, target, 0, 1)
+    sim.mii_rt.port(0).inject_frame(body(100))
+    H.run(core, 600)
+    txcfg = H.read_word(sim, H.MII_RT_CFG + T.TXCFG[1])
+    if cause == "underflow":
+        sim.mii_rt.tx[1].l1.clear()                        # starve the wire
+        sim.mii_rt.tx[1].l1_bytes = 0
+        H.run(core, 100)
+        assert sim.mii_rt.tx[1].frames[0].underflow
+    else:
+        H.write_word(sim, H.MII_RT_CFG + T.TXCFG[1], txcfg & ~T.TX_ENABLE)
+        H.write_word(sim, H.MII_RT_CFG + T.TXCFG[1], txcfg)
+        assert sim.mii_rt.tx[1].frames[0].aborted
+    H.run(core, 20000)                                     # the rest arrives
+    assert len(sim.mii_rt.tx[1].frames) == 1 and not sim.mii_rt.tx[1].frame_in_progress()
+    rx = sim.mii_rt.port(0).inject_frame(body(60, 4))
+    f = wait_idle(sim, core, 1, 2)[1]
+    assert f.wire == T.PRE + rx.data and f.fcs_good
+
+
+def test_pru_frame_after_a_cut_forwarded_one_has_its_preamble(sim_config):
+    # The forwarded preamble belonged to the cut frame; a later PRU frame on
+    # the same port gets TX_AUTO_PREAMBLE's.
+    sim, core = T.make_fwd(sim_config, "am243x", 0, 1)
+    sim.mii_rt.port(0).inject_frame(body(100))
+    H.run(core, 600)
+    H.write_word(sim, H.MII_RT_CFG + T.TXCFG[1], T.AUTO_SEQ)   # disable: cut
+    H.write_word(sim, H.MII_RT_CFG + T.TXCFG[1], T.TX_ENABLE | T.AUTO_PRE)
+    data = body(30, 5)
+    send_r30(sim, core, data, 1)
+    assert wait_idle(sim, core, 1, 2)[1].wire == T.PRE + data + T.fcs(data)
+
+
+# RX_ENABLE and the direct connection: looked at on SOF, as the RX path does.
+
+def set_rx_enable(sim, on):
+    H.write_word(sim, H.MII_RT_CFG, H.CUT_PRE | 0x40 | (H.RX_ENABLE if on else 0))
+
+
+@pytest.mark.parametrize("target", H.TARGETS)
+def test_rx_disable_mid_frame_does_not_leave_the_connection_busy(sim_config, target):
+    sim, core = T.make_fwd(sim_config, target, 0, 1)
+    rx = sim.mii_rt.port(0).inject_frame(body(100))
+    H.run(core, 600)
+    set_rx_enable(sim, False)
+    H.run(core, 20000)
+    frames = sim.mii_rt.tx[1].frames
+    assert [f.wire for f in frames] == [T.PRE + rx.data] and not frames[0].underflow
+    assert not sim.mii_rt.tx[1].frame_in_progress()
+    sim.mii_rt.port(0).inject_frame(body(60, 4))           # not seen: RX is off
+    H.run(core, 20000)
+    assert len(frames) == 1
+    H.write_word(sim, H.MII_RT_CFG + T.TXCFG[1], T.TX_ENABLE)   # drops AUTO_SEQ
+
+
+@pytest.mark.parametrize("target", H.TARGETS)
+def test_rx_re_enable_mid_frame_sends_no_tail(sim_config, target):
+    sim, core = T.make_fwd(sim_config, target, 0, 1)
+    sim.mii_rt.port(0).inject_frame(body(100))
+    H.run(core, 600)
+    set_rx_enable(sim, False)
+    sim.mii_rt.port(0).inject_frame(body(100, 3))          # SOF passes while off
+    while len(sim.mii_rt.tx[1].frames) < 1:
+        H.run(core, 50)
+    H.run(core, 800)                                       # inside the second frame
+    set_rx_enable(sim, True)
+    H.run(core, 20000)
+    assert len(sim.mii_rt.tx[1].frames) == 1
+    assert not sim.mii_rt.tx[1].frame_in_progress()
+    rx = sim.mii_rt.port(0).inject_frame(body(60, 4))
+    assert wait_idle(sim, core, 1, 2)[1].wire == T.PRE + rx.data
+
+
+def test_sof_with_rx_disabled_closes_a_frame_left_open_by_a_mux_change(sim_config):
+    # TX has not started yet (long start delay), so no underflow closes the
+    # truncated frame: the SOF that is not seen has to.
+    sim, core = T.make_fwd(sim_config, "am243x", 0, 1, delay=0x3F0,
+                           auto_fwd_pre=False, auto_pre=True)
+    sim.mii_rt.port(0).inject_frame(body(600))
+    H.run(core, 250)
+    H.write_word(sim, H.MII_RT_CFG, H.CUT_PRE | H.MUX_SEL)  # port 1, RX off
+    unseen = sim.mii_rt.port(1).inject_frame(body(10, 3))
+    H.run(core, 150)
+    H.write_word(sim, H.MII_RT_CFG, H.RX_ENABLE | H.CUT_PRE | H.MUX_SEL)
+    assert sim.mii_rt.tx[1].frames == []
+    H.run(core, 400)                                        # past the unseen frame
+    rx = sim.mii_rt.port(1).inject_frame(body(10, 4))
+    frames = wait_idle(sim, core, 1, 2)
+    assert 0 < len(frames[0].data) < 16 and not frames[0].underflow
+    assert frames[1].wire == T.PRE + rx.data != T.PRE + unseen.data
+
+
 # --------------------------------------------------------------------------
 # Timing: IPG, start delay, link speed (Tables 14-11301, 14-11313)
 # --------------------------------------------------------------------------

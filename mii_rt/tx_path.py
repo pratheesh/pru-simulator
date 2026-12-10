@@ -20,7 +20,10 @@ Modelling decisions the TRM leaves open (all unverified on silicon):
   L2 while L1 (40 B, preamble included) is full.
 * TX underflow = the wire needs the next byte and L1 holds none (or its data
   arrived after the slot).  The frame is aborted and the TX error event
-  raised.  TX overflow = a byte does not fit; it is dropped, the event raised,
+  raised.  An underflow, and a TX_ENABLE clear that cuts a frame on the wire,
+  drop the rest of that frame and close its composition, so the next data
+  starts a new frame.  Frames queued behind its TX_EOF stay.
+  TX overflow = a byte does not fit; it is dropped, the event raised,
   and the port refuses data until TX_RESET (6.4.11.2.4: "An overflow event will
   require a TX_RESET to recover").
 * TX_CRC0/1 hold the FCS as the little-endian word of the four wire bytes; the
@@ -321,7 +324,7 @@ class TxPath:
             self._push_from_r30(value, r30, now, rx_r31)
         if value & (K.CMD_TX_CRC_HIGH | K.CMD_TX_CRC_LOW):
             self._push_crc(value, now)
-        if value & K.CMD_TX_ERROR_NIBBLE:
+        if value & K.CMD_TX_ERROR_NIBBLE and self.frame_open:
             self.pending_error_nibble = True
         if value & K.CMD_TX_EOF:
             self._end_of_frame(crc_err, now)
@@ -366,6 +369,8 @@ class TxPath:
         self.push_bytes(raw[:n] if not (self.txcfg & K.TXCFG_TX_BYTE_SWAP) else raw, now)
 
     def _push_crc(self, value: int, now: Fraction) -> None:
+        if not self.frame_open:
+            return                       # no frame: a late CRC must not start one
         fcs = self.crc.to_bytes(4, "little")
         out = b""
         if value & K.CMD_TX_CRC_HIGH:
@@ -375,8 +380,6 @@ class TxPath:
         if value & K.CMD_TX_CRC_HIGH:
             self.crc_reg_due = (now + K.TX_CRC_VALID_CYCLES * self.core_ns,
                                 int.from_bytes(fcs, "little"))
-        if not self.frame_open:
-            self._begin_frame(now, False)
         for b in out:
             if self._put(("b", b, now), False):
                 self.frame_data.append(b)
@@ -404,10 +407,31 @@ class TxPath:
         self.l1_bytes = self.l2_bytes = 0
         self.overflow_latched = False
         self.tx_eof_flag = False
-        self.fwd_state = "idle" if self.fwd_state != "pre" and self.fwd_state != "data" \
-            else "done"
-        self._new_frame_state()
+        self._close_composition()
         self._update_level()
+
+    def _close_composition(self) -> None:
+        """Forget the frame being composed or forwarded: the next data starts a
+        new one, and the rest of a forwarded frame is not taken."""
+        if self.fwd_state in ("pre", "data"):
+            self.fwd_state = "done"
+        self.auto_pre_done_by_fwd = False
+        self._new_frame_state()
+
+    def _drop_cut_frame(self) -> None:
+        """Purge what is left of a frame cut short on the wire (L1, then L2),
+        up to and including its end marker.  Without a marker the frame is
+        still being composed, so close it."""
+        while self.l1 or self.l2:
+            queue = self.l1 or self.l2
+            kind = queue.popleft()[0]
+            if kind == "eof":
+                return
+            if queue is self.l1:
+                self.l1_bytes -= 1
+            else:
+                self.l2_bytes -= 1
+        self._close_composition()
 
     # -- direct connection (RX L1 -> TX L1) ------------------------------------------------------
     def on_port_event(self, port, ev) -> None:
@@ -421,12 +445,20 @@ class TxPath:
             return
         if ev.kind == "sof":
             self.rxdv_ns = ev.time_ns              # RX_DV rises: start-delay reference
-        if not self.auto_sequence or not (rx.rxcfg & K.RXCFG_RX_ENABLE):
+        if not self.auto_sequence:
             return
         if not self.l1_enabled:
             return
         avail = ev.time_ns + K.SYNC_DELAY_NS
         if ev.kind == "sof":
+            # RX_ENABLE is looked at here only, as in ``RxPath``: a frame taken
+            # at its SOF is forwarded to its end, one that was not is not seen.
+            if not rx.rxcfg & K.RXCFG_RX_ENABLE:
+                if self.fwd_state in ("pre", "data"):
+                    self._forward_end(avail)
+                self.fwd_state = "idle"
+                self.fwd_port = None
+                return
             self.fwd_state = "pre"
             self.fwd_port = port.index
             self.auto_pre_done_by_fwd = bool(rx.rxcfg & K.RXCFG_RX_AUTO_FWD_PRE)
@@ -478,6 +510,7 @@ class TxPath:
         self.advance_to(now)
         if changed & K.TXCFG_TX_ENABLE and not new & K.TXCFG_TX_ENABLE and self.cur is not None:
             self._finish(now, aborted=True)    # "disabled/stopped immediately"
+            self._update_level()
         if (new & K.TXCFG_TX_EN_MODE) and not old & K.TXCFG_TX_EN_MODE:
             self._diag("TX_EN_MODE = 1 gates TX start on iep_cmp[3]/[4]; the IEP compare "
                        "dependency is not modelled, frames start without it")
@@ -509,23 +542,15 @@ class TxPath:
         # TX_EN fell, however the frame ended (Table 6-129); TX_RESET clears the
         # flag again in ``tx_reset``.
         self.tx_eof_flag = True
+        if aborted or underflow:
+            self._drop_cut_frame()
         for sink in self.mii.tx_sinks:
             sink(fr)
         if underflow:
             self.underflow_events += 1
             self._event(K.EVENT_TX_UNDERFLOW)
-            # The rest of the composed frame is flushed with the aborted one.
-            while self.l1 and self.l1[0][0] == "b":
-                self.l1.popleft()
-                self.l1_bytes -= 1
-            if self.l1 and self.l1[0][0] == "eof":
-                self.l1.popleft()
 
     def _try_start(self, now: Fraction) -> bool:
-        # An end marker with no bytes before it (TX_EOF written after its frame
-        # had already underflowed) ends nothing and must not block the next one.
-        while self.l1 and self.l1[0][0] == "eof":
-            self.l1.popleft()
         if not self.l1:
             return False
         if not (self.txcfg & K.TXCFG_TX_ENABLE):

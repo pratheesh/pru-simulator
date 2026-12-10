@@ -156,6 +156,25 @@ SPRUJB6 7.3.10.2.4):
   port that gave the SOF; if `RX_MUX_SEL` moves away mid-frame, the forwarded
   frame is truncated (it underflows once TX L1 is empty) and the connection
   closes at the unseen EOF, so the next frame is not joined to it.
+* Interpretations of the TRM, none checked on silicon:
+  * R31 `TX_EOF` also sets when a frame underflows or a `TX_ENABLE` clear cuts
+    it. SPRUIM2J Table 6-129 ties the flag to TX_EN falling; it does not name
+    these two cases.
+  * Both cases drop what is left of that frame in TX L1 / L2, up to its
+    `TX_EOF`, and close it, so the next data starts a new frame (the TRM says
+    this for `TX_RESET` only, 6.4.11.2.4). Frames queued behind that `TX_EOF`
+    stay. A forwarded frame is not taken up again.
+  * With no frame open, `TX_CRC_HIGH/LOW`, `TX_ERROR_NIBBLE` and `TX_EOF` do
+    nothing. Data pushed after an underflow starts a new frame, also when the
+    firmware meant it as the rest of the old one.
+  * A `TX_ENABLE` clear before TX_EN has risen cuts nothing: the queued bytes
+    stay and are sent after the next enable. The direct connection also keeps
+    filling TX L1 while `TX_ENABLE` is clear, so more than 40 bytes overflow.
+  * The direct connection looks at `RX_ENABLE` at SOF only, like the receive
+    path: a frame in progress is forwarded to its end.
+  * After an `RX_MUX_SEL` change, if the new port's frame starts while the old
+    port's truncated frame is still open in TX L1 (not underflowed, old EOF not
+    reached), the two are joined into one bad frame.
 * Not modelled (reported through `sim.mii_rt.diagnostics`, and as
   `MiiRtUnsupportedError` under `strict_unsupported_xfr`): TX L2 tag insertion,
   VLAN removal, `EXP_FRAME`, `EOF_MCRC_REQ` and TX preemption/IET (R18), the

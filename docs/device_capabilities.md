@@ -153,8 +153,9 @@ SPRUJB6 7.3.10.2.4):
   PRU drives it once that one has halted). A reset of that PRU clears the
   transmit state; UI step-back restores it (frame callbacks that already ran
   are not undone). The direct connection takes bytes and EOF only from the RX
-  port that gave the SOF; if `RX_MUX_SEL` moves away and the frame ends unseen,
-  the forwarded frame is closed there, truncated.
+  port that gave the SOF; if `RX_MUX_SEL` moves away mid-frame, the forwarded
+  frame is truncated (it underflows once TX L1 is empty) and the connection
+  closes at the unseen EOF, so the next frame is not joined to it.
 * Not modelled (reported through `sim.mii_rt.diagnostics`, and as
   `MiiRtUnsupportedError` under `strict_unsupported_xfr`): TX L2 tag insertion,
   VLAN removal, `EXP_FRAME`, `EOF_MCRC_REQ` and TX preemption/IET (R18), the

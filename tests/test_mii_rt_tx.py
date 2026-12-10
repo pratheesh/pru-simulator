@@ -524,6 +524,62 @@ def test_tx_eof_flag_in_data_rdy_mode_dis(sim_config):
     assert not H.r31(core) & H.DATA_RDY
 
 
+# Table 6-129: TX_EOF marks "a 1 --> 0 transition on TX_EN" and clears "when
+# TX_RESET is set or when new data is first loaded".  An aborted or underflowed
+# frame drops TX_EN too, so firmware waiting on the flag must not hang there.
+
+def make_eof(sim_config, target):
+    return T.make_tx(sim_config, target,
+                     rxcfg=H.RX_ENABLE | H.CUT_PRE | H.DATA_RDY_MODE_DIS)
+
+
+@pytest.mark.parametrize("target", H.TARGETS)
+def test_tx_eof_flag_sets_on_underflow_and_clears_on_new_data(sim_config, target):
+    sim, core = make_eof(sim_config, target)
+    T.push(core, body(10))                                # no TX_EOF command
+    assert not H.r31(core) & H.DATA_RDY
+    H.run(core, 3000)                                     # the wire runs dry
+    assert sim.mii_rt.tx[1].frames[0].underflow
+    assert H.r31(core) & H.DATA_RDY
+    T.push(core, body(1))
+    assert not H.r31(core) & H.DATA_RDY
+
+
+@pytest.mark.parametrize("target", H.TARGETS)
+def test_late_tx_eof_after_underflow_does_not_block_the_next_frame(sim_config, target):
+    sim, core = make_eof(sim_config, target)
+    T.push(core, body(10))
+    H.run(core, 3000)
+    H.cmd(core, T.TX_EOF)                                 # too late for that frame
+    data = body(30, 5)
+    send_r30(sim, core, data, 1)
+    assert wait_idle(sim, core, 1, 2)[1].wire == T.PRE + data + T.fcs(data)
+    H.run(core, 1)
+    assert H.r31(core) & H.DATA_RDY
+
+
+@pytest.mark.parametrize("target", H.TARGETS)
+def test_tx_eof_flag_sets_when_tx_enable_clear_aborts_a_frame(sim_config, target):
+    sim, core = make_eof(sim_config, target)
+    T.push(core, body(20))
+    H.run(core, 400)                                      # on the wire
+    assert not H.r31(core) & H.DATA_RDY
+    H.write_word(sim, H.MII_RT_CFG + T.TXCFG[1], T.AUTO_PRE | (0x40 << 16))
+    assert sim.mii_rt.tx[1].frames[0].aborted
+    assert H.r31(core) & H.DATA_RDY
+
+
+@pytest.mark.parametrize("target", H.TARGETS)
+def test_tx_eof_flag_stays_clear_when_tx_reset_aborts_a_frame(sim_config, target):
+    sim, core = make_eof(sim_config, target)
+    T.push(core, body(20))
+    H.run(core, 400)
+    H.cmd(core, T.TX_RESET)
+    assert sim.mii_rt.tx[1].frames[0].aborted
+    assert not H.r31(core) & H.DATA_RDY
+    H.run(core, 3000)
+    assert not H.r31(core) & H.DATA_RDY
+
 # --------------------------------------------------------------------------
 # Timing: IPG, start delay, link speed (Tables 14-11301, 14-11313)
 # --------------------------------------------------------------------------
@@ -969,23 +1025,27 @@ def test_step_back_transmits_the_same_forwarded_frame(sim_config, monkeypatch,
 
 
 def test_forwarded_frame_is_not_joined_across_an_rx_mux_change(sim_config):
-    sim, core = T.make_fwd(sim_config, "am243x", 0, 1)
+    sim, core = T.make_fwd(sim_config, "am243x", 0, 1,
+                           auto_fwd_pre=False, auto_pre=True)
     sim.mii_rt.port(0).inject_frame(b"\x02" * 60)
     sim.mii_rt.port(1).inject_frame(b"\x03" * 60)      # overlaps port 0
     H.run(core, 600)
-    H.write_word(sim, H.MII_RT_CFG,
-                 H.RX_ENABLE | H.CUT_PRE | H.MUX_SEL | 0x40)
+    H.write_word(sim, H.MII_RT_CFG, H.RX_ENABLE | H.CUT_PRE | H.MUX_SEL)
     H.run(core, 20000)
     frames = sim.mii_rt.tx[1].frames
     assert len(frames) == 1
     assert 0x03 not in frames[0].data and not frames[0].fcs_good
     assert 0 < len(frames[0].data) < 64
+    # The connection was closed with that frame: the next one starts clean.
+    rx = sim.mii_rt.port(1).inject_frame(body(60, 4))
+    assert wait_idle(sim, core, 1, 2)[1].wire == T.PRE + rx.data
 
 
 def test_core_reset_does_not_replay_a_passed_frame_into_the_connection(sim_config):
     sim, core = T.make_fwd(sim_config, "am243x", 0, 1)
+    pru1 = start_pru1(sim)
     sim.mii_rt.port(0).inject_frame(body(60))
-    wait_idle(sim, core, 1)
+    H.run(pru1, 20000)                       # the frame passes while PRU0 lags
     core.reset()
     H.run(core, 20000)
     assert sim.mii_rt.tx[1].frames == []

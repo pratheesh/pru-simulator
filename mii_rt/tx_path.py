@@ -216,7 +216,6 @@ class TxPath:
     # -- queueing ---------------------------------------------------------------------
     def _begin_frame(self, avail: Fraction, direct: bool) -> None:
         self.frame_open = True
-        self.tx_eof_flag = False          # cleared "when new data is first loaded"
         self.sent_count = 0
         self.crc = 0
         self.frame_data = bytearray()
@@ -232,6 +231,8 @@ class TxPath:
         is_byte = item[0] == "b"
         if self.overflow_latched:
             return False
+        if is_byte:
+            self.tx_eof_flag = False      # cleared "when new data is first loaded"
         if direct or not self.l2_enabled:
             if is_byte and self.l1_bytes >= K.TX_L1_FIFO_BYTES:
                 self._overflow()
@@ -505,8 +506,9 @@ class TxPath:
         self.last_end = fr.end_ns
         self.cur = None
         self._wire = bytearray()
-        if not aborted and not underflow:
-            self.tx_eof_flag = True                    # TX_EN fell: R31 TX_EOF
+        # TX_EN fell, however the frame ended (Table 6-129); TX_RESET clears the
+        # flag again in ``tx_reset``.
+        self.tx_eof_flag = True
         for sink in self.mii.tx_sinks:
             sink(fr)
         if underflow:
@@ -520,7 +522,11 @@ class TxPath:
                 self.l1.popleft()
 
     def _try_start(self, now: Fraction) -> bool:
-        if not self.l1 or self.l1[0][0] != "b":
+        # An end marker with no bytes before it (TX_EOF written after its frame
+        # had already underflowed) ends nothing and must not block the next one.
+        while self.l1 and self.l1[0][0] == "eof":
+            self.l1.popleft()
+        if not self.l1:
             return False
         if not (self.txcfg & K.TXCFG_TX_ENABLE):
             return False

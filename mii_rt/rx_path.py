@@ -58,6 +58,14 @@ class RxPath:
         self.enabled = False            # GPI mode == MII_G_RT (R31 routed here)
         self.cycle_time_ns = None       # cycles -> ns, set by the owner
         self.events: list[tuple[str, int]] = []   # (name, event number) log
+        # Hooks set by MiiRt.attach (TX half): R31 TX commands, the TX_EOF
+        # flag shown on R31 bit 16, time advance and core reset fan-out.
+        self.tx_command = None
+        self.tx_eof_probe = None
+        self.advance_hook = None
+        self.reset_hook = None
+        self.tx_snapshot = None
+        self.tx_restore = None
         self.reset()
 
     # -- configuration views ------------------------------------------------
@@ -98,6 +106,8 @@ class RxPath:
         now = self.time_ns()
         for port in self.ports:
             port.skip_to(now, self)
+        if self.reset_hook is not None:
+            self.reset_hook()
 
     def _idle_frame_state(self) -> None:
         self.state = "idle"             # idle | pre | data
@@ -307,6 +317,9 @@ class RxPath:
         value |= b0 | (b1 << 8)
         if not (cfg & K.RXCFG_RX_DATA_RDY_MODE_DIS) and len(vis) >= 1:
             value |= K.R31_DATA_RDY
+        elif (cfg & K.RXCFG_RX_DATA_RDY_MODE_DIS and self.tx_eof_probe is not None
+              and self.tx_eof_probe()):
+            value |= K.R31_DATA_RDY     # TX_EOF: Table 6-129 bit 16 (mode DIS = 1)
         if len(vis) >= 1:
             value |= K.R31_BYTE_RDY
         if len(vis) >= 2:
@@ -315,6 +328,8 @@ class RxPath:
 
     def process_r31_command(self, value: int) -> None:
         """R31 write: Table 6-144 command bits (31:16)."""
+        if self.tx_command is not None:
+            self.tx_command(value)          # bits 31:24 belong to the TX path
         if value & K.CMD_RX_RESET:
             self.rx_reset()
             return
@@ -378,13 +393,14 @@ class RxPath:
                             self.l1.popleft()
         # This runs after every instruction: no time conversion on an idle wire.
         port0, port1 = self.ports
-        if not (port0.has_pending(self) or port1.has_pending(self)):
-            return
-        # Both ports: what passes on the unselected one is gone, so a later
-        # RX_MUX_SEL change cannot replay it (on_port_event drops it here).
-        now = self.time_ns()
-        for port in self.ports:
-            port.advance_to(now, self)
+        if port0.has_pending(self) or port1.has_pending(self):
+            # Both ports: what passes on the unselected one is gone, so a later
+            # RX_MUX_SEL change cannot replay it (on_port_event drops it here).
+            now = self.time_ns()
+            for port in self.ports:
+                port.advance_to(now, self)
+        if self.advance_hook is not None:
+            self.advance_hook()
 
     def time_ns(self) -> Fraction:
         """This receiver's present, from its core's cycle count."""
@@ -404,11 +420,15 @@ class RxPath:
         # How far this path has read each port: the queued frames stay on the
         # wire, so rewinding the cursors delivers the same bytes again.
         snap["cursors"] = [port.cursor(self) for port in self.ports]
+        if self.tx_snapshot is not None:
+            snap["tx"] = self.tx_snapshot()
         return snap
 
     def restore(self, snap: dict) -> None:
         import copy
         snap = copy.deepcopy(snap)
+        if self.tx_restore is not None:
+            self.tx_restore(snap.pop("tx"))
         for port, index in zip(self.ports, snap.pop("cursors")):
             port.set_cursor(self, index)
         for k, v in snap.items():

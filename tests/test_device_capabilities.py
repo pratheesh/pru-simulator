@@ -47,8 +47,9 @@ def test_icssm_has_only_prus_and_listed_accelerators(sim_config, target):
     sim = Simulator(sim_config(target=target))
     assert set(sim.cores) == {"pru0", "pru1"}
     for core in sim.cores.values():
-        # IDs 20/21 are the RX L2 banks, modelled by mii_rt (docs/device_capabilities.md).
-        assert set(core.accelerators) == {0, 1, 20, 21, 0x60, 0x61, 0x62, 0x63}
+        # IDs 20/21 are the RX L2 banks and 40 the TX L2 FIFO, modelled by mii_rt
+        # (docs/device_capabilities.md).
+        assert set(core.accelerators) == {0, 1, 20, 21, 40, 0x60, 0x61, 0x62, 0x63}
         assert core.task_ring is None
 
 

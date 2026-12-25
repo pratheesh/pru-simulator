@@ -200,6 +200,18 @@ class MiiPort:
             i += 1
         self._cursors[sink] = i
 
+    def pending_sof_ns(self, now_ns: Fraction, sink):
+        """Start time of the latest frame whose RX_DV has risen by *now_ns* but
+        whose events have not yet reached *sink* (120 ns sync delay), or None."""
+        found = None
+        i = self._cursors.get(sink, 0)
+        events = self._events
+        while i < len(events) and events[i].time_ns <= now_ns:
+            if events[i].kind == "sof":
+                found = events[i].time_ns
+            i += 1
+        return found
+
     def rewind(self) -> None:
         """Forget queued frames and return to time zero (hardware reset)."""
         self._events.clear()

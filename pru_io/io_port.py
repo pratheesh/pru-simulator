@@ -28,6 +28,7 @@ class IOPort:
         self.gpi: int = 0             # sampled by reads from R31
         self.sd_filter: SigmaDeltaFilter | None = None
         self.perif = None             # type: PeripheralInterface | None
+        self.mii_tx_r30 = None        # callable(value, wstrb): MII_RT TX 32-bit push
         self.mii_rx = None            # type: mii_rt.RxPath | None (R31 RX interface)
         self.loopback_mask: int = 0   # which GPO bits feed back to GPI (5 groups × 4 bits)
         self.uart_generator = None  # type: UARTFrameGenerator | None
@@ -55,9 +56,13 @@ class IOPort:
         """
         old_gpo = self.gpo
         self.gpo = value & _MASK_20
+        if self.mii_tx_r30 is not None:
+            self.mii_tx_r30(value, wstrb)
         if self.perif is not None:
             self.perif.process_r30(value, wstrb)
-        if self.sd_filter is not None:
+        # GPCFG mux 2h (MII_G_RT) owns R30/R31: R30[31:16] is the TX mask there, so
+        # bit 25 must not enable the sigma-delta filter.
+        if self.sd_filter is not None and not (self.mii_rx is not None and self.mii_rx.enabled):
             self.sd_filter.process_r30(value)
         if not (value & (1 << 25)) and self.loopback_mask:
             managed = (self._device_pin_mask if self._device_endpoint is None

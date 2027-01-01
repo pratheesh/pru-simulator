@@ -513,7 +513,9 @@ async function reconnectWhenReady() {
 function sendAction(obj) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(obj));
+    return true;
   }
+  return false;
 }
 
 function receiveExecution(state) {
@@ -657,7 +659,7 @@ function renderBpBar(prefix, core, breakpoints) {
     const btn = document.createElement("button");
     btn.textContent = "×";
     btn.title = `Clear breakpoint at ${addr}`;
-    btn.addEventListener("click", () => sendAction({ action: "toggle_breakpoint", core, addr }));
+    btn.addEventListener("click", () => sendAction({ action: "remove_breakpoint", core, addr }));
     chip.appendChild(label);
     chip.appendChild(btn);
     listEl.appendChild(chip);
@@ -894,6 +896,19 @@ function updateIoMux(io, core) {
   if (note) {
     note.textContent = io.mode === 'gpio' ? 'mode: gpio'
       : `mode: ${io.mode} (controls in I/O & Devices › Peripherals)`;
+  }
+}
+
+// The PWM pads belong to the ICSSG, so any core's incoming state can repaint them.
+// Cached states are never replayed here: their pad levels may be older.
+function updatePwmPads(io) {
+  const pwmBox = document.getElementById("pwm-pads");
+  if (!pwmBox) return;
+  const pwm = io.pwm_pins || [];
+  pwmBox.style.display = pwm.length ? "" : "none";
+  const row = document.getElementById("pwm-pads-row");
+  if (row) {
+    row.textContent = pwm.map((v, i) => `${Math.floor(i / 6)}.${Math.floor((i % 6) / 2)}${i % 2 ? "N" : "P"}=${v === null ? "Z" : v}`).join("  ");
   }
 }
 
@@ -2543,7 +2558,15 @@ fileInput.addEventListener("change", e => {
       if (!availableCores.includes(core)) return;
       const bytes = new Uint8Array(ev.target.result);
       const b64 = btoa(String.fromCharCode(...bytes));
-      sendAction({action: "load_elf", core, data: b64});
+      if (!sendAction({action: "load_elf", core, data: b64})) {
+        showErrors(["Not connected to simulator server"]);
+        return;
+      }
+      if (core === currentCore) {
+        prevRegisters = mcFreshRegs(); sourceList.innerHTML = ""; _lastSourceKey = '';
+      }
+      mcLastSourceKey[core] = '';
+      delete coreStates[core];
     };
     reader.readAsArrayBuffer(file);
   } else {
@@ -4404,6 +4427,8 @@ function applyCoreSelection(next, fromSession = false) {
     // Inspection must not detach a running device or change execution membership.
     selectEditorCore(currentCore);
     prevRegisters = mcFreshRegs(); _lastSourceKey = '';
+    clientBreakpoints = new Set();
+    renderBpBar("", currentCore, clientBreakpoints);
     sourceList.replaceChildren(); initSpadState();
     devicePanelCore = currentCore;
     updateCtableForCore();
@@ -4556,6 +4581,7 @@ function paintCoreState(state, fromCache = false) {
 function updateCoreState(state) {
   if (!availableCores.includes(state.core)) return;
   coreStates[state.core] = state;
+  updatePwmPads(state.io || {});
   paintCoreState(state, !!state.view_only);
   updateCoresControl();
 }

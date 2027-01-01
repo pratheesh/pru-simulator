@@ -120,10 +120,10 @@ function inspector() {
     document: { querySelectorAll: () => [], getElementById: () => null }, window: {},
     stopRun: noop, stopSim: noop, persistCoreSelection: noop, renderCorePanes: noop,
     selectEditorCore: noop, syncDeviceCoreSelect: noop, updateCoresControl: noop, sendAction: command => requests.push(command),
-    updateRegisters: noop, updateSpad: noop, updateSource: noop, updatePins: noop, updateSDPanel: noop,
+    updateRegisters: noop, updateSpad: noop, updateSource: noop, updatePins: noop, updatePwmPads: noop, updateSDPanel: noop,
     updatePerifPanel: noop, updateI2CPanel: noop, updateDevicePanel: noop, drawGraph: noop,
     memAutoOnStateChange: () => { memoryRefreshes++; },
-    mcFreshRegs: () => [], sourceList: { replaceChildren: noop }, initSpadState: noop,
+    mcFreshRegs: () => [], sourceList: { replaceChildren: noop }, initSpadState: noop, renderBpBar: noop,
     syncGpioLoopback: noop, updateCtableForCore: noop, mcBreakpoints: {}, updateMCRegisters: noop, updateMCSource: noop,
   });
   vm.runInContext(readFileSync(new URL('../ui/static/cores.js', import.meta.url), 'utf8'), context);

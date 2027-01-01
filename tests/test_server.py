@@ -740,3 +740,44 @@ def test_state_reports_each_cores_actual_gpio_loopback_mask(fresh_sim):
     assert sink.payload["io"]["gpio_loopback_mask"] == 0xF
     asyncio.run(srv._send_state(sink, "pru1"))
     assert sink.payload["io"]["gpio_loopback_mask"] == 0
+
+
+def test_toggle_breakpoint_ignores_negative_address(fresh_sim):
+    assert fresh_sim.load("pru0", "nop\nnop\nhalt") == []
+
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"action": "toggle_breakpoint", "core": "pru0", "addr": -1})
+        reply = ws.receive_json()
+        assert reply["type"] == "state"
+        assert reply["breakpoints"] == []
+
+    assert fresh_sim.cores["pru0"].breakpoints == set()
+
+
+def test_remove_breakpoint_rejects_invalid_addr_and_keeps_socket_open(fresh_sim):
+    assert fresh_sim.load("pru0", "nop\nnop\nhalt") == []
+    fresh_sim.cores["pru0"].breakpoints.update({0, 2})
+
+    with client.websocket_connect("/ws") as ws:
+        for payload in (
+            {"action": "remove_breakpoint", "core": "pru0"},
+            {"action": "remove_breakpoint", "core": "pru0", "addr": True},
+            {"action": "remove_breakpoint", "core": "pru0", "addr": False},
+            {"action": "remove_breakpoint", "core": "pru0", "addr": 1.5},
+            {"action": "remove_breakpoint", "core": "pru0", "addr": "bad"},
+            {"action": "remove_breakpoint", "core": "pru0", "addr": -1},
+        ):
+            ws.send_json(payload)
+            reply = ws.receive_json()
+            assert reply["type"] == "error"
+            assert reply["tag"] == "ws"
+
+        assert fresh_sim.cores["pru0"].breakpoints == {0, 2}
+
+        # Socket remains open and accepts subsequent idempotent removals.
+        ws.send_json({"action": "remove_breakpoint", "core": "pru0", "addr": 2})
+        assert ws.receive_json()["breakpoints"] == [0]
+        ws.send_json({"action": "remove_breakpoint", "core": "pru0", "addr": 2})
+        assert ws.receive_json()["breakpoints"] == [0]
+        ws.send_json({"action": "remove_breakpoint", "core": "pru0", "addr": 0})
+        assert ws.receive_json()["breakpoints"] == []

@@ -21,7 +21,7 @@ function tab() {
     stopRun:notify => stops.push(['run',notify]), stopSim:notify => stops.push(['sim',notify]),
     sendAction:request => requests.push(request), persistCoreSelection() {}, renderCorePanes() {},
     selectEditorCore() {}, syncDeviceCoreSelect() {}, updateCoresControl() {}, paintCoreState() {},
-    mcFreshRegs:() => [], sourceList:{replaceChildren() {}}, initSpadState() {},
+    mcFreshRegs:() => [], sourceList:{replaceChildren() {}}, initSpadState() {}, renderBpBar() {},
     syncGpioLoopback() {}, updateCtableForCore() {}, lastAppliedCores:null, simRunning:false, runPending:null, prevExecutionOwner:false,
   });
   vm.runInContext(cores,context);

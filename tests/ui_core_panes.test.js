@@ -76,7 +76,7 @@ function dashboard({ used, shown, focus }) {
     multiCoreMode: used.length > 1, executionReady: true, coreStates: {},
     mcPrevRegs: {}, mcLastSourceKey: {}, _lastSourceKey: '', sourceList: new Node(),
     stopRun() {}, stopSim() {}, sendAction: r => requests.push(r), selectEditorCore() {},
-    mcFreshRegs: () => [], initSpadState() {}, syncGpioLoopback() {}, updateCtableForCore() {},
+    mcFreshRegs: () => [], initSpadState() {}, renderBpBar() {}, syncGpioLoopback() {}, updateCtableForCore() {},
     persistCoreSelection() {}, syncDeviceCoreSelect() {}, paintCoreState() {}, updateCoresControl() {},
     buildMCRegTable() {}, updatePins() {},
     currentTree: {}, currentMode: 'sc',

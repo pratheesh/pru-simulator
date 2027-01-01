@@ -76,7 +76,7 @@ test('target replacement clears stale inspectors without requesting a removed co
     _lastSourceKey: 'old', sourceList: { textContent: 'old source', replaceChildren() { this.textContent = ''; } },
     devicePanelCore: 'rtu1', coreStates: {},
     document: { querySelectorAll: () => [button] },
-    mcFreshRegs: () => Array(32).fill('0x00000000'), initSpadState() {}, updateCtableForCore() {},
+    mcFreshRegs: () => Array(32).fill('0x00000000'), initSpadState() {}, renderBpBar() {}, updateCtableForCore() {},
     persistCoreSelection() {}, renderCorePanes() {}, syncDeviceCoreSelect() {},
     paintCoreState() {}, updateCoresControl() {}, sendAction(action) { actions.push(action); },
   });
@@ -290,7 +290,7 @@ function ioDashboard(cores = ['pru0', 'pru1', 'rtu0', 'rtu1', 'txpru0']) {
   const context = vm.createContext({
     availableCores: cores, coreStates: {}, currentCore: 'pru0', devicePanelCore: 'pru0',
     coreSelection: { shown: ['pru0'] }, mcBreakpoints: {}, updateMCRegisters() {}, updateMCSource() {},
-    updateDevicePanel() {}, updateUI() {}, sendAction: action => actions.push(action),
+    updateDevicePanel() {}, updateUI() {}, updateCoresControl() {}, sendAction: action => actions.push(action),
     document: {
       activeElement: null,
       createElement: tag => new Node(tag, registry),
@@ -306,8 +306,8 @@ function ioDashboard(cores = ['pru0', 'pru1', 'rtu0', 'rtu1', 'txpru0']) {
     const IO_LOOPBACK_RANGES = ['3:0', '7:4', '11:8', '15:12', '19:16'];
     const IO_MUX_OPTIONS = [['0', 'GPIO'], ['1', 'Peripheral Interface'], ['3', 'SD']];`, context);
   for (const name of ['ioEl', 'ioSection', 'buildPinGrid', 'buildGpioDirectionControls', 'buildIoBlock',
-    'renderIoBlocks', 'updateGpioDirections', 'paintGpioDirections', 'updateIoMux', 'updatePins', 'handleGpiClick',
-    'syncGpioLoopback', 'onLoopbackToggle', 'paintCoreState']) {
+    'renderIoBlocks', 'updateGpioDirections', 'paintGpioDirections', 'updateIoMux', 'updatePwmPads', 'updatePins', 'handleGpiClick',
+    'syncGpioLoopback', 'onLoopbackToggle', 'paintCoreState', 'updateCoreState']) {
     const fn = app.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`));
     assert.ok(fn, `${name} is implemented`);
     vm.runInContext(fn[0], context);
@@ -371,6 +371,34 @@ test('both cores pins render, and a PRU1 state message does not repaint PRU0', (
   const lb = core => d.registry.get(`loopback-strip-${core}`).children.map(b => b.classList.contains('active'));
   assert.deepEqual(lb('pru0'), [true, false, false, false, false]);
   assert.deepEqual(lb('pru1'), [false, false, false, false, false]);
+});
+
+test('PWM pad values appear on the page and the section hides without PWM', () => {
+  const html = readFileSync(`${__dirname}/../ui/static/index.html`, 'utf8');
+  const d = ioDashboard();
+  // Build only the elements the real page declares, so a missing one fails here.
+  for (const id of ['pwm-pads', 'pwm-pads-row']) {
+    assert.equal(html.split(`id="${id}"`).length - 1, 1, `index.html declares #${id} once`);
+    new Node('div', d.registry).id = id;
+  }
+  const box = d.registry.get('pwm-pads'), row = d.registry.get('pwm-pads-row');
+  const pads = [1, 0, null, ...Array(9).fill(null), 0, 1, ...Array(10).fill(null)];
+  d.context.updateCoreState(gpioState('pru0', [0], [0], { pwm_pins: pads }));
+  assert.equal(box.style.display, '');
+  const shown = row.textContent.split(/\s+/);
+  assert.equal(shown.length, 24);
+  assert.deepEqual(shown.slice(0, 4), ['0.0P=1', '0.0N=0', '0.1P=Z', '0.1N=Z']);
+  assert.deepEqual(shown.slice(12, 14), ['2.0P=0', '2.0N=1']);
+  // The pads belong to the ICSSG, not to a core: an RTU state message repaints them too.
+  pads[0] = 0;
+  d.context.updateCoreState(gpioState('rtu0', [0], [0], { pwm_pins: pads }));
+  assert.equal(row.textContent.split(/\s+/)[0], '0.0P=0');
+  // Replaying PRU0's older cached state (core selection, block rebuild) must not bring old levels back.
+  d.context.paintCoreState(gpioState('pru0', [0], [0], { pwm_pins: [1, ...pads.slice(1)] }), true);
+  assert.equal(row.textContent.split(/\s+/)[0], '0.0P=0', 'stale cached pads are not painted');
+  // ICSS-M devices send no pwm_pins.
+  d.context.updateCoreState(gpioState('pru0', [0], [0]));
+  assert.equal(box.style.display, 'none');
 });
 
 test('state for a core without a block (RTU) is ignored by the I/O Pins panel', () => {

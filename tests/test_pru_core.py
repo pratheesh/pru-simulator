@@ -630,6 +630,160 @@ class TestLOOP:
         run_to_halt(core)
         assert reg(core, 0) == 3
 
+    # TI pru-simulator issue #133. PRU Assembly Instruction User Guide
+    # (SPRUIJ2), Hardware Loop Assist (LOOP): "When the loop count is set
+    # from a register, only the 16 LS bits are used (regardless of the field
+    # size). If this 16-bit value is zero, the instruction jumps directly to
+    # the end of loop." Expected
+    # values are hand-derived from that rule, not read from the model: body
+    # "add r0,r0,1" runs N times for count N. The 1-cycle cost of a skipped
+    # LOOP is an assumption, not checked on silicon.
+    def test_loop_immediate_zero_skips_body(self):
+        # An immediate 0 is accepted by the simulator but is not assemblable
+        # on silicon (immediate range 1-256).
+        core = make_core(
+            "ldi r0, 0\n"
+            "loop end, 0\n"
+            "add r0, r0, 1\n"
+            "end:\n"
+            "halt\n"
+        )
+        run_to_halt(core)
+        assert reg(core, 0) == 0
+
+    def test_loop_register_zero_skips_body(self):
+        core = make_core(
+            "ldi r0, 0\n"
+            "ldi r1, 0\n"
+            "loop end, r1\n"
+            "add r0, r0, 1\n"
+            "end:\n"
+            "halt\n"
+        )
+        run_to_halt(core)
+        assert reg(core, 0) == 0
+
+    def test_loop_register_one_runs_body_once(self):
+        core = make_core(
+            "ldi r0, 0\n"
+            "ldi r1, 1\n"
+            "loop end, r1\n"
+            "add r0, r0, 1\n"
+            "end:\n"
+            "halt\n"
+        )
+        run_to_halt(core)
+        assert reg(core, 0) == 1
+
+    def test_loop_register_0x10000_skips_body(self):
+        # Only the 16 low bits of a register count are used: 0x10000 -> 0.
+        core = make_core(
+            "ldi r0, 0\n"
+            "ldi32 r1, 0x10000\n"
+            "loop end, r1\n"
+            "add r0, r0, 1\n"
+            "end:\n"
+            "halt\n"
+        )
+        run_to_halt(core)
+        assert reg(core, 0) == 0
+
+    def test_loop_register_0x10001_runs_body_once(self):
+        # 0x10001 -> low 16 bits = 1.
+        core = make_core(
+            "ldi r0, 0\n"
+            "ldi32 r1, 0x10001\n"
+            "loop end, r1\n"
+            "add r0, r0, 1\n"
+            "end:\n"
+            "halt\n"
+        )
+        run_to_halt(core)
+        assert reg(core, 0) == 1
+
+    def test_loop_register_count_uses_all_16_low_bits(self):
+        # Counts between 0x100 and 0xFFFF run the body exactly that many
+        # times, so a mask narrower than 16 bits (0xFF, 0x7FFF) is caught.
+        # The helper's default step budget is too small for these loops.
+        for count in (0x100, 0x1234, 0x8001, 0xFFFF):
+            core = make_core(
+                "ldi r0, 0\n"
+                f"ldi32 r1, {count:#x}\n"
+                "loop end, r1\n"
+                "add r0, r0, 1\n"
+                "end:\n"
+                "halt\n"
+            )
+            core.run(count * 2 + 100)
+            assert reg(core, 0) == count, hex(count)
+
+    def test_loop_register_count_high_half_is_ignored(self):
+        # The upper 16 bits are dropped before use: 0xABCD0100 -> 0x100.
+        core = make_core(
+            "ldi r0, 0\n"
+            "ldi32 r1, 0xABCD0100\n"
+            "loop end, r1\n"
+            "add r0, r0, 1\n"
+            "end:\n"
+            "halt\n"
+        )
+        core.run(1000)
+        assert reg(core, 0) == 0x100
+
+    def test_loop_zero_costs_one_cycle_for_the_loop_instruction(self):
+        # ldi, ldi, loop, halt = 4 instructions; the skipped body adds none.
+        core = make_core(
+            "ldi r0, 0\n"
+            "ldi r1, 0\n"
+            "loop end, r1\n"
+            "add r0, r0, 1\n"
+            "add r0, r0, 1\n"
+            "end:\n"
+            "halt\n"
+        )
+        run_to_halt(core)
+        assert core.counters.cycles == 4
+
+    def test_loop_nested_inner_zero(self):
+        # Outer runs 3 times; inner count 0 each time, so its body never
+        # runs (r2 stays 0) while the outer body tail runs 3 times (r0 == 3).
+        core = make_core(
+            "ldi r0, 0\n"
+            "ldi r2, 0\n"
+            "ldi r3, 3\n"
+            "ldi r4, 0\n"
+            "loop outer_end, r3\n"
+            "loop inner_end, r4\n"
+            "add r2, r2, 1\n"
+            "inner_end:\n"
+            "add r0, r0, 1\n"
+            "outer_end:\n"
+            "halt\n"
+        )
+        run_to_halt(core)
+        assert reg(core, 2) == 0
+        assert reg(core, 0) == 3
+
+    def test_loop_inner_and_outer_share_end_label(self):
+        # Both LOOPs name the same end label. The inner count is 0, so it
+        # jumps to the shared end; the end-of-loop check then counts the
+        # outer loop, which re-enters the inner LOOP, 3 passes in all. The
+        # body never runs (r0 stays 0). Cycles, counted by hand: 3 ldi +
+        # outer loop + 3 inner loop passes + halt = 8. Must terminate.
+        core = make_core(
+            "ldi r0, 0\n"
+            "ldi r3, 3\n"
+            "ldi r4, 0\n"
+            "loop end, r3\n"
+            "loop end, r4\n"
+            "add r0, r0, 1\n"
+            "end:\n"
+            "halt\n"
+        )
+        run_to_halt(core)
+        assert reg(core, 0) == 0
+        assert core.counters.cycles == 8
+
 
 # ---------------------------------------------------------------------------
 # Reset
@@ -744,6 +898,182 @@ def test_a_failed_load_keeps_the_faulting_program_and_its_fault(load):
     assert core.instructions is program
     assert core._parser.labels == labels
     assert core.halted
+
+
+@pytest.mark.parametrize(
+    "load",
+    [
+        lambda core: core.load_asm("ldi r0, 10\nldi r1, 20\nhalt"),
+        lambda core: core.load_binary([0x24000080, 0x2A000000], b"", 0),
+    ],
+    ids=["load_asm", "load_binary"],
+)
+def test_loading_a_different_program_clears_the_previous_programs_breakpoints(load):
+    """Breakpoints belong to the loaded program's addresses, so a different load clears them."""
+    core = make_core("ldi r0, 1\nldi r1, 2\nhalt")
+    core.breakpoints.update({1, 2})
+
+    assert load(core) == []
+    assert core.breakpoints == set()
+
+    # Running the newly loaded program must not stop at the old breakpoint address.
+    core.reset()
+    core.run()
+    assert core.halted
+
+
+@pytest.mark.parametrize(
+    ("initial_load", "reload_same"),
+    [
+        (
+            lambda core: core.load_asm("ldi r0, 1\nldi r1, 2\nhalt"),
+            lambda core: core.load_asm("ldi r0, 1\nldi r1, 2\nhalt"),
+        ),
+        (
+            lambda core: core.load_binary([0x24000080, 0x2A000000], b"", 0),
+            lambda core: core.load_binary([0x24000080, 0x2A000000], b"", 0),
+        ),
+    ],
+    ids=["load_asm", "load_binary"],
+)
+def test_reloading_the_same_program_keeps_breakpoints(initial_load, reload_same):
+    """Reloading the same instruction list preserves the core's breakpoints."""
+    mem = MemoryBus()
+    mem.add_region(MemoryRegion("DRAM0", 0x0000, 0x2000, 2, 1, 0))
+    core = PRUCore("PRU0", mem, XFRBus(), IOPort())
+    assert initial_load(core) == []
+    core.breakpoints.add(1)
+
+    assert reload_same(core) == []
+    assert core.breakpoints == {1}
+
+    core.reset()
+    core.run()
+    assert core.pc == 1 and not core.halted
+
+
+@pytest.mark.parametrize(
+    ("initial_asm", "reload"),
+    [
+        (
+            "ldi r0, 1\nagain:\njmp again\n",
+            lambda core: core.load_asm("ldi r0, 1\nrenamed:\njmp renamed\n"),
+        ),
+        (
+            "ldi r0, 1\nagain:\njmp again\n",
+            # Binary encoding of `ldi r0, 1` (0x240001E0) and `jmp 1` (0x21000100).
+            lambda core: core.load_binary([0x240001E0, 0x21000100], b"", 0),
+        ),
+        (
+            "lbco &r1, c24, 0, 4\nhalt\n",
+            # Binary encoding of `lbco &r1, c24, 0, 4` (0x91003881) and `halt` (0x2A000000).
+            lambda core: core.load_binary([0x91003881, 0x2A000000], b"", 0),
+        ),
+    ],
+    ids=["renamed_label", "equivalent_binary_jump", "equivalent_binary_lbco"],
+)
+def test_renaming_label_or_loading_equivalent_binary_keeps_breakpoints(initial_asm, reload):
+    """Label spelling alone does not change program identity when execution matches."""
+    core = make_core(initial_asm)
+    core.breakpoints.add(1)
+
+    assert reload(core) == []
+    assert core.breakpoints == {1}
+
+
+@pytest.mark.parametrize(
+    ("initial_asm", "updated_asm"),
+    [
+        (
+            "ldi r0, 1\nagain:\njmp again\n",
+            "again:\nldi r0, 1\njmp again\n",
+        ),
+        (
+            "target:\njmp target\nhalt\n",
+            "target:\njmp r0\nhalt\n",
+        ),
+        (
+            "lbco &r1, c24, 0, 4\nhalt\n",
+            "lbco &r1, c25, 0, 4\nhalt\n",
+        ),
+        (
+            "c24:\nc25:\nlbco &r1, c24, 0, 4\nhalt\n",
+            "c24:\nc25:\nlbco &r1, c25, 0, 4\nhalt\n",
+        ),
+        (
+            "foo:\nlbco &r1, foo, 0, 4\nhalt\n",
+            "lbco &r1, 0, 0, 4\nhalt\n",
+        ),
+    ],
+    ids=[
+        "moved_label_target",
+        "label_to_register_target",
+        "different_constant_table",
+        "constant_table_shadows_label",
+        "label_to_constant_table_index",
+    ],
+)
+def test_changing_label_target_register_target_or_constant_table_clears_breakpoints(
+    initial_asm, updated_asm
+):
+    """Changing the resolved target, operand kind, or constant-table entry clears breakpoints."""
+    core = make_core(initial_asm)
+    core.breakpoints.add(1)
+
+    assert core.load_asm(updated_asm) == []
+    assert core.breakpoints == set()
+
+
+@pytest.mark.parametrize(
+    "first_load",
+    [
+        lambda core: core.load_asm("ldi r0, 1\nldi r1, 2\nhalt"),
+        lambda core: core.load_binary([0x24000080, 0x2A000000], b"", 0),
+        lambda core: core.load_binary([], b"", 0),
+    ],
+    ids=["load_asm", "load_binary", "empty_binary"],
+)
+def test_first_load_clears_breakpoints_set_before_any_program(first_load):
+    """Breakpoints set on an empty core are discarded when the first program loads."""
+    mem = MemoryBus()
+    mem.add_region(MemoryRegion("DRAM0", 0x0000, 0x2000, 2, 1, 0))
+    core = PRUCore("PRU0", mem, XFRBus(), IOPort())
+    core.breakpoints.update({0, 1})
+
+    assert first_load(core) == []
+    assert core.breakpoints == set()
+
+
+@pytest.mark.parametrize(
+    "load",
+    [
+        lambda core: core.load_asm("ldi r1\n"),
+        lambda core: core.load_binary(["not a word"], b"", 0),
+        lambda core: core.load_binary([], b"x", 0xF0000000),
+    ],
+    ids=["load_asm", "bad_disassembly", "unmapped_data"],
+)
+def test_a_failed_load_keeps_the_previous_programs_breakpoints(load):
+    """A load that fails installs nothing, so existing breakpoints stay in place."""
+    core = make_core("ldi r0, 1\nldi r1, 2\nhalt")
+    core.breakpoints.update({1, 2})
+
+    assert load(core) != []
+    assert core.breakpoints == {1, 2}
+
+
+def test_reset_preserves_breakpoints_for_the_loaded_program():
+    """Resetting execution keeps breakpoints on the currently loaded program."""
+    core = make_core("ldi r0, 1\nldi r1, 2\nhalt")
+    core.breakpoints.add(1)
+
+    core.run()
+    assert core.pc == 1 and not core.halted
+
+    core.reset()
+    assert core.breakpoints == {1}
+    core.run()
+    assert core.pc == 1 and not core.halted
 
 
 # ---------------------------------------------------------------------------

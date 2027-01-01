@@ -7,7 +7,7 @@ from fractions import Fraction
 
 from mii_rt import constants as K
 from mii_rt.intc import NullIntc
-from mii_rt.l2 import RxL2Bank0, RxL2Bank1
+from mii_rt.l2 import RxL2Bank0, RxL2Bank1, RxL2Done
 from mii_rt.port import MiiPort
 from mii_rt.registers import MiiRtConfig
 from mii_rt.rx_path import RxPath
@@ -21,23 +21,31 @@ class MiiRt:
     """MII_RT: two ports, two RX paths (PRU0 / PRU1), two TX paths (TX0 / TX1)."""
 
     def __init__(self, target_family: str = "icssg", intc=None,
+                 rx_profile: str = K.RX_PROFILE_DEFAULT,
                  tx_profile: str = K.TX_PROFILE_DEFAULT) -> None:
         if target_family not in ("icssg", "icssm"):
             raise ValueError("target_family must be 'icssg' or 'icssm'")
+        if rx_profile not in K.RX_PROFILES:
+            raise ValueError(f"rx_profile must be one of {K.RX_PROFILES}")
         if tx_profile not in K.TX_PROFILES:
             raise ValueError(f"tx_profile must be one of {K.TX_PROFILES}")
         self.family = target_family
+        self.rx_profile = rx_profile
         self.tx_profile = tx_profile
         self.intc = intc if intc is not None else NullIntc()
         self.core_clock_mhz = 200.0
         self.cores: list = []
         self.diagnostics: list[str] = []
         self.tx_sinks: list = []          # callables(TxFrame) run when a frame ends
-        self.config = MiiRtConfig(target_family, on_change=self._cfg_changed,
-                                 tx_profile=tx_profile)
+        self.config = MiiRtConfig(target_family, rx_profile,
+                                  rx_fifo_level=lambda pru: len(self.rx[pru].l1),
+                                  on_change=self._cfg_changed,
+                                  tx_profile=tx_profile)
         self.ports = (MiiPort(0), MiiPort(1))
-        self.rx = (RxPath(0, self.config, self.ports, self.intc, device=target_family),
-                   RxPath(1, self.config, self.ports, self.intc, device=target_family))
+        self.rx = (RxPath(0, self.config, self.ports, self.intc, device=target_family,
+                          profile=rx_profile),
+                   RxPath(1, self.config, self.ports, self.intc, device=target_family,
+                          profile=rx_profile))
         for path in self.rx:
             for port in self.ports:
                 port.sinks.append(path)
@@ -60,6 +68,8 @@ class MiiRt:
     def set_link_speed(self, port: int, mbps: int) -> None:
         if mbps == 1000 and self.family != "icssg":
             raise ValueError("1 Gbit/s needs RGMII, which ICSSM does not have")
+        if mbps == 1000 and self.rx_profile != K.RX_PROFILE_DEFAULT:
+            raise ValueError("the older PRU-ICSS has MII only (10/100 Mbit/s)")
         self.ports[port].set_speed(mbps)
 
     def attach(self, core, pru: int, clock_mhz=None) -> RxPath:
@@ -78,6 +88,9 @@ class MiiRt:
         core.accelerators[K.TX_L2_ID] = TxL2(self, pru)
         core.accelerators[K.RX_L2_BANK0_ID] = RxL2Bank0(path)
         core.accelerators[K.RX_L2_BANK1_ID] = RxL2Bank1(path)
+        if (self.rx_profile == K.RX_PROFILE_DEFAULT
+                and K.RX_L2_DONE_ID in core.capabilities.broadside_ids):
+            core.accelerators[K.RX_L2_DONE_ID] = RxL2Done(path)   # RX_L2_DONE
         path.cycle_time_ns = lambda cycles, _c=core: Fraction(cycles) * 1000 / Fraction(_c.clock_mhz)
         return path
 

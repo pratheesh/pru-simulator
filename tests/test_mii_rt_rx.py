@@ -155,13 +155,13 @@ def test_flag_clear_commands(sim_config):
     _, flags = H.collect_r31(core)
     v = H.r31(core)
     assert v & H.RX_SOF and v & H.RX_SFD and v & H.RX_EOF and v & H.MIN_FRM and v & H.RX_ERROR
-    H.cmd(core, H.SOF_CLR)
+    H.cmd_settled(core, H.SOF_CLR)
     assert not H.r31(core) & H.RX_SOF and H.r31(core) & H.RX_SFD
-    H.cmd(core, H.SFD_CLR)
+    H.cmd_settled(core, H.SFD_CLR)
     assert not H.r31(core) & H.RX_SFD
-    H.cmd(core, H.EOF_CLR)
+    H.cmd_settled(core, H.EOF_CLR)
     assert not H.r31(core) & (H.RX_EOF | H.EOF_ERROR) and H.r31(core) & H.MIN_FRM
-    H.cmd(core, H.ERROR_CLR)
+    H.cmd_settled(core, H.ERROR_CLR)
     assert not H.r31(core) & (H.MIN_FRM | H.RX_ERROR)
 
 
@@ -178,7 +178,7 @@ def test_l1_fifo_overflow_drops_and_reset_recovers(sim_config):
         H.run(core, 2)
     assert held == list(H.payload(32))        # first 32 bytes kept, rest dropped
     assert (38, ) == tuple(e for e in sim.intc.raised if e == 38)[:1]   # PRU0_RX_OVERFLOW
-    H.cmd(core, H.RESET)
+    H.cmd_settled(core, H.RESET | H.EOF_CLR)     # a reset alone keeps RX_EOF (measured)
     assert not H.r31(core) & (H.BYTE_RDY | H.RX_EOF)
 
 
@@ -249,7 +249,7 @@ def test_bad_fcs_flags_error_crc_and_event(sim_config, target, n):
     assert flags & H.ERROR_CRC                    # bit 24
     assert not flags & H.RX_ERROR                 # CRC is not part of RX_ERROR (Table 6-129 bit 19)
     assert 36 in sim.intc.raised                  # PRU0_RX_CRC, system event 36
-    H.cmd(core, H.ERROR_CLR)
+    H.cmd_settled(core, H.ERROR_CLR)
     assert not H.r31(core) & H.ERROR_CRC
 
 
@@ -280,7 +280,7 @@ def test_rx_err_does_not_stop_the_next_frame(sim_config):
     sim.mii_rt.port(0).inject_frame(H.payload(76), rx_err_at=10)
     sim.mii_rt.port(0).inject_frame(H.payload(60))
     H.collect_r31(core)
-    H.cmd(core, H.EOF_CLR | H.ERROR_CLR | H.SOF_CLR | H.SFD_CLR)
+    H.cmd_settled(core, H.EOF_CLR | H.ERROR_CLR | H.SOF_CLR | H.SFD_CLR)
     data, flags = H.collect_r31(core)
     assert data == H.payload(60) + (zlib.crc32(H.payload(60)) & 0xFFFFFFFF).to_bytes(4, "little")
     assert not flags & (H.RX_ERR | H.RX_ERROR)
@@ -314,10 +314,10 @@ def test_frame_size_registers_are_honoured(sim_config):
     sim.mii_rt.port(0).inject_frame(H.payload(98))               # 102 bytes: too long
     _, f1 = H.collect_r31(core)
     assert not f1 & (H.MIN_FRM | H.MAX_FRM)
-    H.cmd(core, H.EOF_CLR | H.ERROR_CLR)
+    H.cmd_settled(core, H.EOF_CLR | H.ERROR_CLR)
     _, f2 = H.collect_r31(core)
     assert not f2 & (H.MIN_FRM | H.MAX_FRM)
-    H.cmd(core, H.EOF_CLR | H.ERROR_CLR)
+    H.cmd_settled(core, H.EOF_CLR | H.ERROR_CLR)
     d3, f3 = H.collect_r31(core)
     assert f3 & H.MAX_FRM and len(d3) == 100
 
@@ -382,7 +382,7 @@ def test_back_to_back_frames_at_min_ifg_through_r31(sim_config, target):
         data, flags = H.collect_r31(core)
         assert data == fr + (zlib.crc32(fr) & 0xFFFFFFFF).to_bytes(4, "little")
         assert not flags & (H.ERROR_CRC | H.RX_ERROR)
-        H.cmd(core, H.EOF_CLR | H.SOF_CLR | H.SFD_CLR)
+        H.cmd_settled(core, H.EOF_CLR | H.SOF_CLR | H.SFD_CLR)
 
 
 def test_1g_frame_reaches_r31_on_icssg(sim_config):
@@ -418,14 +418,21 @@ def test_l2_receives_frame_across_both_banks(sim_config, target, n):
     assert flags & H.RX_EOF
 
 
+@pytest.mark.parametrize("target", H.TARGETS)
 @pytest.mark.parametrize("n", [60, 64, 70, 128, 131])
-def test_l2_bad_fcs_sets_status_error_crc(sim_config, n):
-    sim, core = H.make(sim_config, rxcfg=L2_CFG)
+def test_l2_bad_fcs_sets_status_error_crc(sim_config, target, n):
+    sim, core = H.make(sim_config, target, rxcfg=L2_CFG)
     sim.mii_rt.port(0).inject_frame(H.payload(n - 4), fcs="bad")
     data, first, last, flags = H.collect_l2(core)
     assert len(data) == n
     assert last & 0x80 and last & 0x08             # Table 6-130 bit 7 with EOF
-    assert flags & H.ERROR_CRC
+    # RX L2 on, RX_L2_G_EN 0: R31 holds no ERROR_CRC (the status array has it).
+    # MEASURED for ERROR_CRC on an LP-AM243 only (49 byte bad-FCS runt).  On the
+    # LP-AM261 the hiding of RX_ERROR and RX_MIN_FRM_CNT_ERR was measured (44 and
+    # 40 byte frames); ERROR_CRC follows from the same rule there: INFERRED.
+    # Longer frames follow the same rule (not measured).  Changed from
+    # "flags & ERROR_CRC" for ICSSM.
+    assert not flags & H.ERROR_CRC
 
 
 def test_l2_rx_err_status_bits(sim_config):
@@ -466,9 +473,20 @@ def test_l2_xin_instruction_reads_bank_registers(sim_config):
     assert not core.unsupported_xfr                   # IDs 20/21 are modelled now
 
 
+def set_g_en(sim, on=True):
+    """ICSS_G_CFG bit 2 RX_L2_G_EN, through the bus as firmware writes it."""
+    word = H.read_word(sim, H.G_CFG)
+    H.write_word(sim, H.G_CFG, word | 4 if on else word & ~4)
+
+
 def test_l2_backpressure_until_done_and_reset(sim_config):
-    # 6.4.11.2.3.7: L2 backpressures L1 after the L2 EOF until RX_L2_DONE.
+    # 6.4.11.2.3.7: L2 backpressures L1 after the L2 EOF until RX_L2_DONE - on an
+    # LP-AM243 only with ICSS_G_CFG bit 2 RX_L2_G_EN at 1 (MEASURED).  Changed:
+    # the bit is set here (the hold was unconditional); the status array
+    # assertions moved to the no-hold test below, because with the bit at 1
+    # R10:R13 hold meta data.
     sim, core = H.make(sim_config, rxcfg=L2_CFG)
+    set_g_en(sim)
     p = sim.mii_rt.port(0)
     p.inject_frame(H.payload(76))
     p.inject_frame(H.payload(28, seed=9))
@@ -477,12 +495,29 @@ def test_l2_backpressure_until_done_and_reset(sim_config):
     body = H.payload(76) + zlib.crc32(H.payload(76)).to_bytes(4, "little")
     assert H.bank_image(core, 0)[2] == 80 % 64        # pointer has not moved since EOF
     assert H.bank_image(core, 0)[0][:16] == body[64:80]   # first frame intact, second not written
-    # Firmware clears the flags, then signals RX_L2_DONE (no RX_RESET: it would
-    # flush the frame waiting in L1).  The held frame then flows into L2 behind
-    # the first one: pointer 16 -> 48.
-    H.cmd(core, H.SOF_CLR | H.SFD_CLR | H.EOF_CLR)
+    # Firmware clears the flags, then signals RX_L2_DONE.  With the bit at 1 the
+    # silicon also rewinds the pointer to 0 and leaves the old data bytes; the
+    # held frame then flows into L2 from 0.
+    H.cmd_settled(core, H.SOF_CLR | H.SFD_CLR | H.EOF_CLR)
     sim.mii_rt.rx[0].l2_done()
     H.run(core, 8)
+    want = H.payload(28, seed=9) + zlib.crc32(H.payload(28, seed=9)).to_bytes(4, "little")
+    b0, _, ptr = H.bank_image(core, 0)
+    assert ptr == len(want)
+    assert b0[:len(want)] == want
+    assert H.r31(core) & H.RX_EOF
+
+
+def test_l2_second_frame_flows_in_without_hold_when_g_en_is_0(sim_config):
+    # The old hold test's second half, with the bit at its reset value 0: no
+    # hold (MEASURED on an LP-AM243), the second frame follows the first in L2
+    # without RX_L2_DONE, pointer 16 -> 48.
+    sim, core = H.make(sim_config, rxcfg=L2_CFG)
+    p = sim.mii_rt.port(0)
+    p.inject_frame(H.payload(76))
+    p.inject_frame(H.payload(28, seed=9))
+    H.run_until(core, lambda: H.r31(core) & H.RX_EOF)
+    H.run(core, 6000)
     want = H.payload(28, seed=9) + zlib.crc32(H.payload(28, seed=9)).to_bytes(4, "little")
     b0, st0, ptr = H.bank_image(core, 0)
     b1, st1, _ = H.bank_image(core, 1)
@@ -493,24 +528,32 @@ def test_l2_backpressure_until_done_and_reset(sim_config):
     assert H.r31(core) & H.RX_EOF
 
 
-def test_rx_l2_done_clears_listed_flags_only(sim_config):
+@pytest.mark.parametrize("target", H.TARGETS)
+def test_rx_l2_done_clears_listed_flags_only(sim_config, target):
     # Table 6-129: bits 29, 28, 24, 20 are cleared by RX_L2_DONE; SOF/SFD are not.
-    sim, core = H.make(sim_config, rxcfg=L2_CFG)
+    # Changed: the bit RX_L2_G_EN is set (on an LP-AM243 and an LP-AM261 RX_L2_DONE
+    # does nothing with it at 0) and the SOF/SFD check now holds for no target:
+    # on both chips R31 has no SOF and SFD with RX L2 on.
+    sim, core = H.make(sim_config, target, rxcfg=L2_CFG)
+    set_g_en(sim)
     sim.mii_rt.port(0).inject_frame(H.payload(60), fcs="bad")
     H.run_until(core, lambda: H.r31(core) & H.RX_EOF)
     assert H.r31(core) & H.ERROR_CRC
     sim.mii_rt.rx[0].l2_done()
     v = H.r31(core)
     assert not v & (H.RX_EOF | H.ERROR_CRC | H.MIN_FRM | H.MAX_FRM)
-    assert v & H.RX_SOF and v & H.RX_SFD
+    assert not v & (H.RX_SOF | H.RX_SFD)
 
 
 @pytest.mark.parametrize("n", [60, 70, 100])
-def test_l2_done_without_rx_reset_leaves_pointer_mid_buffer(sim_config, n):
-    # Table 6-137: "IF Packet less than 64B you also need to issue RX_RESET".
-    # L2 DONE + SOF/EOF clear does not replace the RX FIFO reset: R18 is not
-    # rewound, so the next frame starts mid-buffer.
+def test_l2_done_with_g_en_rewinds_the_pointer_without_rx_reset(sim_config, n):
+    # Table 6-137 says: "IF Packet less than 64B you also need to issue RX_RESET".
+    # On an LP-AM261 with RX_L2_G_EN at 1 RX_L2_DONE alone sets R18 to 0 (MEASURED,
+    # 44 byte frame; the length of the frames here is not measured).  Changed: this
+    # test expected the pointer to stay mid-buffer (from the manual, not
+    # measured) and now expects the second frame to start at 0.
     sim, core = H.make(sim_config, "am261x", rxcfg=L2_CFG)
+    set_g_en(sim)
     p = sim.mii_rt.port(0)
     p.inject_frame(H.payload(n - 4))
     p.inject_frame(H.payload(n - 4, seed=5))
@@ -523,8 +566,7 @@ def test_l2_done_without_rx_reset_leaves_pointer_mid_buffer(sim_config, n):
     H.run_until(core, lambda: H.r31(core) & H.RX_EOF)
     H.run(core, 8)
     ptr2 = H.bank_image(core, 0)[2]
-    assert ptr2 == (2 * n) % 64                       # second frame did not start at R18 = 0
-    assert ptr2 != n % 64 or n % 64 == 0
+    assert ptr2 == n % 64                             # second frame started at R18 = 0
 
 
 def test_rx_reset_zeroes_l2_and_pointer_and_aborts_frame(sim_config):
@@ -626,9 +668,9 @@ def test_error_clr_clears_max_preamble_error(sim_config):
     sim.mii_rt.port(0).inject_frame(H.payload(60), preamble=8)
     H.collect_r31(core)
     assert H.r31(core) & H.MAX_PRE
-    H.cmd(core, H.EOF_CLR | H.SOF_CLR | H.SFD_CLR)
+    H.cmd_settled(core, H.EOF_CLR | H.SOF_CLR | H.SFD_CLR)
     assert H.r31(core) & H.MAX_PRE
-    H.cmd(core, H.ERROR_CLR)
+    H.cmd_settled(core, H.ERROR_CLR)
     assert not H.r31(core) & (H.MAX_PRE | H.RX_ERROR)
 
 
@@ -640,7 +682,7 @@ def test_eof_error_bit_follows_eof_and_error_events(sim_config):
     H.collect_r31(core)
     v = H.r31(core)
     assert v & H.RX_EOF and v & H.EOF_ERROR and not v & H.RX_ERROR
-    H.cmd(core, H.EOF_CLR)
+    H.cmd_settled(core, H.EOF_CLR)
     assert not H.r31(core) & (H.RX_EOF | H.EOF_ERROR)
     # an RX_ERROR frame: ERROR_CLR alone clears bit 27 while EOF stays
     sim, core = H.make(sim_config)
@@ -648,7 +690,7 @@ def test_eof_error_bit_follows_eof_and_error_events(sim_config):
     H.collect_r31(core)
     v = H.r31(core)
     assert v & H.RX_ERROR and v & H.RX_EOF and v & H.EOF_ERROR
-    H.cmd(core, H.ERROR_CLR)
+    H.cmd_settled(core, H.ERROR_CLR)
     v = H.r31(core)
     assert v & H.RX_EOF and not v & (H.EOF_ERROR | H.RX_ERROR)
 
@@ -696,7 +738,7 @@ def test_mii_mode_owns_r31_when_sigma_delta_enable_is_still_latched(sim_config):
     sim.mii_rt.port(0).inject_frame(H.payload(60))
     H.run(core, 100)
     assert H.r31(core) & H.RX_SOF                    # read path
-    H.cmd(core, H.SOF_CLR)
+    H.cmd_settled(core, H.SOF_CLR)
     assert not H.r31(core) & H.RX_SOF                # command path
 
 
@@ -864,7 +906,7 @@ def test_step_back_across_eof_keeps_an_rx_reset_frame_aborted(sim_config, monkey
     monkeypatch.setattr(server, "sim", sim)
     sim.mii_rt.port(0).inject_frame(H.payload(60))
     H.run(core, 200)
-    H.cmd(core, H.RESET)                             # abort mid-frame
+    H.cmd_settled(core, H.RESET | H.SOF_CLR | H.SFD_CLR | H.EOF_CLR)   # abort mid-frame
     snap = server._snapshot("pru0")
     H.run(core, 2000)                                # the aborted frame ends
     assert H.r31(core) == 0
@@ -1004,3 +1046,702 @@ def test_pru_reset_keeps_a_frame_injected_while_an_rtu_is_ahead(sim_config, pru,
     sim.reset(f"pru{pru}")
     data, _ = H.collect_r31(core, limit=20_000)
     assert data[:60] == H.payload(60)
+
+
+# --------------------------------------------------------------------------
+# Receive rules measured on an LP-AM261 (ICSSM) and an LP-AM243 (ICSSG)
+# --------------------------------------------------------------------------
+
+LOCKUP_ASM = """
+    ldi  r4, 0
+    ldi  r5, 0
+wait_eof:
+    qbbc wait_eof, r31, 20        ; wait for the frame's RX_EOF (bit 20)
+    ldi  r31.w2, 0x0004           ; RX_RESET alone (bit 18)
+    qbbs kept, r31, 20            ; RX_EOF still set after the reset?
+    qba  next
+kept:
+    ldi  r4, 1
+next:
+    ldi  r31.w2, 0x0044           ; RX_RESET + RX_EOF_CLR (bits 18 and 22)
+    qbbs kept2, r31, 20
+    qba  done
+kept2:
+    ldi  r5, 1
+done:
+    halt
+"""
+
+
+@pytest.mark.parametrize("pru", [0, 1])
+def test_rx_reset_alone_does_not_clear_rx_eof(sim_config, pru):
+    # Measured on an LP-AM261: RX_RESET (bit 18) alone leaves the R31 RX_EOF
+    # flag (bit 20) set, so a loop that only resets the FIFO after an end of
+    # frame sees bit 20 for ever.  R31.w2 = 0x0044 (bit 22 in the same write)
+    # clears it.  r4 = RX_EOF survived the reset-only write, r5 = it survived
+    # the 0x0044 write.
+    mux = H.MUX_SEL if pru else 0
+    rxcfg = H.RX_ENABLE | H.CUT_PRE | mux
+    sim, core = H.make(sim_config, "am261x", pru=pru, rxcfg=rxcfg)
+    sim.mii_rt.port(pru).inject_frame(H.payload(60))
+    assert core.load_asm(LOCKUP_ASM) == []
+    core.pc = 0
+    core.run(max_steps=20_000)
+    assert core.halted
+    assert core.registers.regs[4] == 1            # reset only: still set
+    assert core.registers.regs[5] == 0            # 0x0044: cleared
+    # Measured on an LP-AM243 too (ICSSG): RX_RESET alone leaves RX_EOF set.
+    # The test used to assert the opposite for ICSSG, where the rule was off.
+    # r5 is 1 there for a different reason: the clear in the 0x0044 write takes
+    # three cycles and the test reads bit 20 on the very next instruction.
+    sim, core = H.make(sim_config, "am243x", pru=pru, rxcfg=rxcfg)
+    sim.mii_rt.port(pru).inject_frame(H.payload(60))
+    assert core.load_asm(LOCKUP_ASM) == []
+    core.pc = 0
+    core.run(max_steps=20_000)
+    assert core.registers.regs[4] == 1
+    assert core.registers.regs[5] == 1
+
+
+LATE_CLEAR_ASM = """
+    ldi  r4, 0
+    ldi  r5, 0
+    ldi  r8, 300
+wait1:
+    qbbc wait1, r31, 20            ; frame 1 EOF
+delay:
+    sub  r8, r8, 1
+    qbne delay, r8, 0              ; ~600 cycles: middle of frame 2
+    ldi  r31.w2, 0x0040            ; RX_EOF_CLR alone, frame 2 in progress
+wait2:
+    qbbc wait2, r31, 20            ; frame 2 EOF
+    qbbs crc1, r31, 24             ; ERROR_CRC (bit 24) on the good frame?
+    qba  fixed
+crc1:
+    ldi  r4, 1
+fixed:
+    ldi  r31.w2, 0x0044            ; RX_RESET + RX_EOF_CLR at the frame end
+wait3:
+    qbbc wait3, r31, 20            ; frame 3 EOF
+    qbbs crc2, r31, 24
+    qba  done
+crc2:
+    ldi  r5, 1
+done:
+    halt
+"""
+
+
+@pytest.mark.parametrize("pru", [0, 1])
+def test_late_eof_clr_flags_crc_on_the_next_good_frame(sim_config, pru):
+    # Measured on an LP-AM261: RX_EOF_CLR (bit 22) written while the next
+    # frame is arriving raises the RX_CRC event and the ERROR_CRC flag for
+    # that frame although its FCS is good.  The clear in the same write as
+    # RX_RESET, right at the end of the frame, does not.  r4 = false CRC from
+    # the late clear, r5 = false CRC from the same-write clear.
+    mux = H.MUX_SEL if pru else 0
+    rxcfg = H.RX_ENABLE | H.CUT_PRE | mux
+    sim, core = H.make(sim_config, "am261x", pru=pru, rxcfg=rxcfg)
+    p = sim.mii_rt.port(pru)
+    for _ in range(3):
+        p.inject_frame(H.payload(60))             # all three frames are good
+    assert core.load_asm(LATE_CLEAR_ASM) == []
+    core.pc = 0
+    core.run(max_steps=50_000)
+    assert core.halted
+    assert core.registers.regs[4] == 1            # late clear: CRC flagged
+    assert 36 + 12 * pru in sim.intc.raised       # ... and the RX_CRC event
+    assert core.registers.regs[5] == 0            # same-write clear: no flag
+    # On ICSSG the same code lands the clear in the preamble of frame 2, where
+    # a clear raises nothing (measured on an LP-AM243).  Mid-frame clears on
+    # ICSSG are in the LP-AM243 tests below.
+    sim, core = H.make(sim_config, "am243x", pru=pru, rxcfg=rxcfg)
+    p = sim.mii_rt.port(pru)
+    for _ in range(3):
+        p.inject_frame(H.payload(60))
+    assert core.load_asm(LATE_CLEAR_ASM) == []
+    core.pc = 0
+    core.run(max_steps=50_000)
+    assert core.registers.regs[4] == 0
+    assert 36 + 12 * pru not in sim.intc.raised
+
+
+MARKED_SPIN_ASM = """
+    ldi  r8, 300
+wait1:
+    qbbc wait1, r31, 20            ; frame 1 EOF
+delay:
+    sub  r8, r8, 1
+    qbne delay, r8, 0
+    ldi  r31.w2, 0x0040            ; RX_EOF_CLR alone, frame 2 in progress
+spin:
+    qba  spin
+"""
+
+
+@pytest.mark.parametrize("pru", [0, 1])
+def test_step_back_inside_a_marked_frame_keeps_the_mark(sim_config, monkeypatch, pru):
+    # A snapshot taken between the late clear and the EOF of the marked frame
+    # must carry the mark: stepping back and running forward again flags the
+    # CRC error on the same good frame a second time.
+    from ui import server
+    mux = H.MUX_SEL if pru else 0
+    sim, core = H.make(sim_config, "am261x", pru=pru,
+                       rxcfg=H.RX_ENABLE | H.CUT_PRE | mux)
+    monkeypatch.setattr(server, "sim", sim)
+    p = sim.mii_rt.port(pru)
+    p.inject_frame(H.payload(60))
+    p.inject_frame(H.payload(60))                 # both frames are good
+    assert core.load_asm(MARKED_SPIN_ASM) == []
+    core.pc = 0
+    H.run_until(core, lambda: H.r31(core) & H.RX_EOF)        # frame 1 EOF
+    H.run_until(core, lambda: not H.r31(core) & H.RX_EOF)    # the clear retired
+    snap = server._snapshot(f"pru{pru}")
+    H.run_until(core, lambda: H.r31(core) & H.RX_EOF)        # frame 2 EOF
+    assert H.r31(core) & H.ERROR_CRC                         # marked: CRC flagged
+    server._restore(f"pru{pru}", snap)
+    assert not H.r31(core) & H.RX_EOF                        # mid-frame again
+    H.run_until(core, lambda: H.r31(core) & H.RX_EOF)
+    assert H.r31(core) & H.ERROR_CRC                         # the mark survived
+    assert sim.intc.raised.count(36 + 12 * pru) == 2         # flagged twice
+
+
+# --------------------------------------------------------------------------
+# Model behaviour that no board has measured (assumptions, pinned as they are)
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("pru", [0, 1])
+def test_rx_reset_alone_keeps_rx_eof_error_assumption(sim_config, pru):
+    # ASSUMPTION, not measured: the board measurement covers RX_EOF (bit 20)
+    # only.  The model ties RX_EOF_ERROR (bit 27) to RX_EOF, so a reset-only
+    # write keeps both and bit 22 in the same write clears both.  The other
+    # flags (RX_SOF, RX_SFD) are cleared by the reset, also unmeasured.  If a
+    # board shows bit 27 behaving differently, change the model and this test.
+    mux = H.MUX_SEL if pru else 0
+    sim, core = H.make(sim_config, "am261x", pru=pru,
+                       rxcfg=H.RX_ENABLE | H.CUT_PRE | mux)
+    sim.mii_rt.port(pru).inject_frame(H.payload(60))
+    H.collect_r31(core)
+    v = H.r31(core)
+    assert v & H.RX_EOF and v & H.EOF_ERROR and v & H.RX_SOF and v & H.RX_SFD
+    H.cmd(core, H.RESET)
+    v = H.r31(core)
+    assert v & H.RX_EOF and v & H.EOF_ERROR               # kept together
+    assert not v & (H.RX_SOF | H.RX_SFD)                  # cleared (assumed)
+    H.cmd(core, H.RESET | H.EOF_CLR)
+    assert not H.r31(core) & (H.RX_EOF | H.EOF_ERROR)
+
+
+@pytest.mark.parametrize("pru", [0, 1])
+def test_rx_reset_alone_in_mid_frame_keeps_a_stale_eof_assumption(sim_config, pru):
+    # NOT MEASURED ON A BOARD: what the model does today.  RX_EOF and
+    # RX_EOF_ERROR left over from an earlier frame survive a reset-only write
+    # that lands in the middle of the next frame; the killed frame raises its
+    # EOF event once and the rest of that frame adds nothing.  Bit 22 in the same write clears the stale flags.
+    mux = H.MUX_SEL if pru else 0
+    sim, core = H.make(sim_config, "am261x", pru=pru,
+                       rxcfg=H.RX_ENABLE | H.CUT_PRE | mux)
+    port = sim.mii_rt.port(pru)
+    port.inject_frame(H.payload(60))
+    H.collect_r31(core)                                   # frame 1: EOF set, not cleared
+    assert H.r31(core) & H.RX_EOF
+    port.inject_frame(H.payload(200))
+    H.run(core, 16 * 60)                                  # inside frame 2
+    rx = sim.mii_rt.rx[pru]
+    assert rx.state == "data"
+    before = list(sim.intc.raised)
+    H.cmd(core, H.RESET)
+    v = H.r31(core)
+    assert v & H.RX_EOF and v & H.EOF_ERROR               # stale flags survive
+    assert not v & (H.RX_SOF | H.RX_SFD | H.BYTE_RDY)
+    assert len(sim.intc.raised) - len(before) == 1        # one EOF event
+    H.run(core, 16 * 300)                                 # rest of frame 2 passes
+    assert len(sim.intc.raised) - len(before) == 1        # no second event
+    assert H.r31(core) == v                               # flags unchanged
+    # the same mid-frame write with bit 22 clears the stale flags
+    sim2, core2 = H.make(sim_config, "am261x", pru=pru,
+                         rxcfg=H.RX_ENABLE | H.CUT_PRE | mux)
+    port2 = sim2.mii_rt.port(pru)
+    port2.inject_frame(H.payload(60))
+    H.collect_r31(core2)
+    port2.inject_frame(H.payload(200))
+    H.run(core2, 16 * 60)
+    H.cmd(core2, H.RESET | H.EOF_CLR)
+    assert not H.r31(core2) & (H.RX_EOF | H.EOF_ERROR)
+
+
+def test_seen_frame_implies_a_frame_state(sim_config):
+    # seen_frame and state are only ever changed together, so "seen_frame and
+    # state != idle" is the same as "seen_frame".  Checked at every step across
+    # a frame to its end, a reset in the middle of a frame and a hard reset.
+    sim, core = H.make(sim_config, "am261x")
+    rx = sim.mii_rt.rx[0]
+    port = sim.mii_rt.port(0)
+
+    def check(steps):
+        for _ in range(steps):
+            core.step()
+            assert not rx.seen_frame or rx.state != "idle"
+
+    port.inject_frame(H.payload(60))
+    check(16 * 90)
+    port.inject_frame(H.payload(200))
+    check(16 * 40)
+    H.cmd(core, H.RESET)
+    check(16 * 300)
+    port.inject_frame(H.payload(200))
+    check(16 * 40)
+    H.cmd(core, H.EOF_CLR)                                # late clear mid-frame
+    check(16 * 300)
+
+
+# --------------------------------------------------------------------------
+# Receive rules measured on an LP-AM243 (ICSSG, PRU0, 100 Mbit/s loopback)
+#
+# These run the same sequences as the board probe, as PRU code in the
+# simulator.  AM64x has the same ICSSG by the documents: the rules are
+# inferred for it.  Frames use a good FCS; the runt is 48 bytes after the SFD
+# (RX_MIN_FRM reset 3Fh), which gives the R31 flag word the board read.
+# --------------------------------------------------------------------------
+
+FLAGS = 0x3FF80000                      # R31 bits 19..29
+ICSSG_CFG = H.RX_ENABLE | H.DATA_RDY_MODE_DIS | H.CUT_PRE | 0x200
+CLR4 = H.SOF_CLR | H.SFD_CLR | H.EOF_CLR | H.ERROR_CLR      # 0x00F0_0000
+RESET_CLR4 = H.RESET | CLR4                                  # 0x00F4_0000
+
+
+def icssg_sim(sim_config, pru=0, l2=False, target="am243x"):
+    mux = H.MUX_SEL if pru else 0
+    return H.make(sim_config, target, pru=pru,
+                  rxcfg=ICSSG_CFG | mux | (H.L2_EN if l2 else 0))
+
+
+def w2(cmd):
+    """The `ldi r31.w2, ...` immediate of an R31 command word."""
+    return f"0x{cmd >> 16:04X}"
+
+
+def drain_asm(tag):
+    """Pop bytes (counted in r11) until the frame's RX_EOF and an empty FIFO."""
+    return f"""
+d_{tag}:
+    mov  r7, r31
+    qbbs p_{tag}, r7, 17
+    qbbc d_{tag}, r7, 20
+    qba  e_{tag}
+p_{tag}:
+    ldi  r31.w2, 0x0001
+    add  r11, r11, 1
+    nop
+    nop
+    qba  d_{tag}
+e_{tag}:
+"""
+
+
+def q1_asm(cmd, l2=False):
+    """Q1: a frame, R31 word before, one R31 command, samples 1..8 and a late
+    read (r9 before, r10..r17 samples, r19 late, r20 L2 pointer)."""
+    if l2:
+        head = "w1:\n    qbbc w1, r31, 20\n"
+    else:
+        head = "    ldi r11, 0\n" + drain_asm("a")
+    return head + f"""
+    mov  r9, r31
+    ldi  r31.w2, {w2(cmd)}
+    mov  r10, r31
+    mov  r11, r31
+    mov  r12, r31
+    mov  r13, r31
+    mov  r14, r31
+    mov  r15, r31
+    mov  r16, r31
+    mov  r17, r31
+    ldi  r0, 20
+dl:
+    sub  r0, r0, 1
+    qbne dl, r0, 0
+    mov  r19, r31
+    xin  20, &r18, 4
+    and  r20, r18, 0x3F
+    halt
+"""
+
+
+def run_q1(sim_config, cmd, pru=0, l2=False, runt=False, target="am243x"):
+    sim, core = icssg_sim(sim_config, pru, l2, target)
+    sim.mii_rt.port(pru).inject_frame(H.payload(44 if runt else 60))
+    assert core.load_asm(q1_asm(cmd, l2)) == []
+    core.pc = 0
+    core.run(max_steps=50_000)
+    assert core.halted
+    regs = core.registers.regs
+    before = regs[9] & FLAGS
+    samples = [regs[i] & FLAGS for i in range(10, 18)]
+    return before, samples, regs[19] & FLAGS, regs[20], sim
+
+
+@pytest.mark.parametrize("pru", [0, 1])
+@pytest.mark.parametrize("runt,want", [(False, 0x08700000), (True, 0x28780000)])
+def test_icssg_reset_alone_keeps_the_status_flags_l2_off(sim_config, pru, runt, want):
+    # LP-AM243, L2 off: RX_RESET alone leaves every flag the frame set
+    # (good frame: EOF, SFD, SOF, EOF_ERROR; runt also RX_ERROR and
+    # RX_MIN_FRM_CNT_ERR) for 8 instructions and at the 32nd.
+    before, samples, late, _, _ = run_q1(sim_config, H.RESET, pru, runt=runt)
+    assert before == want
+    assert samples == [want] * 8
+    assert late == want
+
+
+@pytest.mark.parametrize("pru", [0, 1])
+@pytest.mark.parametrize("runt", [False, True])
+def test_icssg_reset_alone_keeps_eof_flags_l2_on(sim_config, pru, runt):
+    # LP-AM243, L2 on: RX_EOF and RX_EOF_ERROR stay over a reset-only write and
+    # the L2 pointer is zero.  (The board's snapshot held only these two flags
+    # for both frames; the model holds more in L2 mode, see the docs.)
+    keep = H.RX_EOF | H.EOF_ERROR
+    before, samples, late, ptr, _ = run_q1(sim_config, H.RESET, pru, l2=True, runt=runt)
+    assert before & keep == keep
+    assert [s & keep for s in samples] == [keep] * 8
+    assert late & keep == keep
+    assert ptr == 0
+
+
+@pytest.mark.parametrize("pru", [0, 1])
+@pytest.mark.parametrize("cmd", [RESET_CLR4, CLR4])
+def test_icssg_clear_bits_clear_the_flags_on_the_third_instruction(sim_config, pru, cmd):
+    # The four *_CLR bits, with and without RX_RESET: instructions 1 and 2 after
+    # the write still read the old flags, instruction 3 on reads them cleared.
+    before, samples, late, _, _ = run_q1(sim_config, cmd, pru, runt=True)
+    assert before == 0x28780000
+    assert samples[:2] == [before, before]
+    assert samples[2:] == [0] * 6
+    assert late == 0
+
+
+@pytest.mark.parametrize("pru", [0, 1])
+def test_icssg_clear_bits_with_l2_on_clear_the_eof_flags(sim_config, pru):
+    # Not covered by a board case (open): the model clears what the bits name
+    # with L2 on as well, with the same delay.  Pinned as an assumption.
+    keep = H.RX_EOF | H.EOF_ERROR
+    before, samples, late, ptr, _ = run_q1(sim_config, RESET_CLR4, pru, l2=True)
+    assert samples[0] & keep == keep and samples[1] & keep == keep
+    assert not any(s & keep for s in samples[2:])
+    assert not late & keep
+    assert ptr == 0
+
+
+def test_icssg_flags_read_old_until_the_core_has_run_three_cycles(sim_config):
+    # A core that does not run sees no change: the clear takes core cycles.
+    sim, core = icssg_sim(sim_config)
+    sim.mii_rt.port(0).inject_frame(H.payload(60))
+    H.collect_r31(core)
+    assert H.r31(core) & H.RX_EOF
+    H.cmd(core, H.EOF_CLR)
+    assert H.r31(core) & H.RX_EOF
+    H.run(core, 1)
+    assert H.r31(core) & H.RX_EOF
+    H.run(core, 1)
+    assert H.r31(core) & H.RX_EOF
+    H.run(core, 1)
+    assert not H.r31(core) & (H.RX_EOF | H.EOF_ERROR)
+
+
+def test_icssg_clear_does_not_wipe_a_flag_set_after_the_write(sim_config):
+    # Model choice, not measured: a clear names the flags that are set when it
+    # is written.  A flag the next frame sets during the delay survives.
+    sim, core = icssg_sim(sim_config)
+    rx = sim.mii_rt.rx[0]
+    rx.flags = H.RX_EOF | H.EOF_ERROR
+    H.cmd(core, H.EOF_CLR)
+    rx.flags |= H.RX_SOF
+    H.run(core, 4)
+    assert H.r31(core) & H.RX_SOF
+    assert not H.r31(core) & H.RX_EOF
+
+
+def test_icssg_step_back_keeps_a_pending_clear(sim_config, monkeypatch):
+    from ui import server
+    sim, core = icssg_sim(sim_config)
+    monkeypatch.setattr(server, "sim", sim)
+    sim.mii_rt.port(0).inject_frame(H.payload(60))
+    H.collect_r31(core)
+    H.cmd(core, H.EOF_CLR)
+    H.run(core, 1)
+    snap = server._snapshot("pru0")                   # clear still pending
+    H.run(core, 5)
+    assert not H.r31(core) & H.RX_EOF
+    server._restore("pru0", snap)
+    assert H.r31(core) & H.RX_EOF                     # pending again
+    H.run(core, 2)
+    assert not H.r31(core) & H.RX_EOF                 # lands at the same cycle
+
+
+def test_icssg_core_reset_drops_a_pending_clear(sim_config):
+    sim, core = icssg_sim(sim_config)
+    sim.mii_rt.port(0).inject_frame(H.payload(60))
+    H.collect_r31(core)
+    H.cmd(core, H.EOF_CLR)
+    assert sim.mii_rt.rx[0].pending_clears
+    core.reset()
+    assert not sim.mii_rt.rx[0].pending_clears
+
+
+@pytest.mark.parametrize("target", ["am261x", "am263x", "am62x"])
+def test_icssm_clears_stay_immediate_and_reset_keeps_only_eof(sim_config, target):
+    # Pins unchanged behaviour: nothing measured on ICSSG applies to ICSSM.
+    sim, core = H.make(sim_config, target)
+    sim.mii_rt.port(0).inject_frame(H.payload(60))
+    H.collect_r31(core)
+    H.cmd(core, H.SOF_CLR)
+    assert not H.r31(core) & H.RX_SOF
+    H.cmd(core, H.RESET)
+    v = H.r31(core)
+    assert v & H.RX_EOF and v & H.EOF_ERROR and not v & (H.RX_SFD | H.RX_SOF)
+
+
+def test_am64x_follows_am243x_inferred(sim_config):
+    # AM64x has the same ICSSG by the documents; the rules are inferred for it.
+    _, core64 = H.make(sim_config, "am64x")
+    _, core243 = H.make(sim_config, "am243x")
+    a, b = (c.io_port.mii_rx for c in (core64, core243))
+    for name in ("rule_clear_bits_are_delayed", "rule_late_eof_clr_sets_flag",
+                 "rule_late_eof_clr_needs_sfd"):
+        assert getattr(a, name) == getattr(b, name)
+    assert a.rule_clear_bits_are_delayed
+
+
+# ---- Q2: RX_EOF_CLR against the next frame (L2 off) -------------------------
+
+def q2_asm(mode, at=0):
+    """Frame A drained, its SOF/SFD cleared (RX_EOF left set), then frame B is
+    met by `mode`; r12 = bytes of B, r13 = R31 at B's end; then frame C."""
+    asm = "    ldi r11, 0\n" + drain_asm("a") + f"""
+    ldi  r31.w2, {w2(H.SOF_CLR | H.SFD_CLR)}
+    nop
+    nop
+    nop
+    nop
+"""
+    clr = w2(H.EOF_CLR)
+    if mode in ("idle", "reset_idle"):
+        cmd = clr if mode == "idle" else w2(H.RESET | H.EOF_CLR)
+        asm += f"""
+    ldi  r8, 100
+dly:
+    sub  r8, r8, 1
+    qbne dly, r8, 0
+    ldi  r31.w2, {cmd}
+    nop
+    nop
+    nop
+    nop
+    ldi  r11, 0
+"""
+    elif mode in ("reset_pre", "preamble"):
+        cmd = w2(H.RESET | H.EOF_CLR) if mode == "reset_pre" else clr
+        asm += f"""
+ws:
+    qbbc ws, r31, 22
+    ldi  r31.w2, {cmd}
+    nop
+    nop
+    nop
+    nop
+    ldi  r11, 0
+"""
+    else:                                   # land after `at` bytes after the SFD
+        asm += f"""
+wf:
+    qbbc wf, r31, 21
+    ldi  r11, 0
+body:
+    mov  r7, r31
+    qble land, r11, {at}
+    qbbs two, r7, 18
+    qbbs one, r7, 17
+    qba  body
+two:
+    ldi  r31.w2, 0x0002
+    add  r11, r11, 2
+    nop
+    nop
+    qba  body
+one:
+    ldi  r31.w2, 0x0001
+    add  r11, r11, 1
+    nop
+    nop
+    qba  body
+land:
+    mov  r16, r11
+    ldi  r31.w2, {clr}
+    nop
+    nop
+    nop
+    nop
+"""
+    asm += drain_asm("b") + """
+    mov  r12, r11
+    mov  r13, r31
+"""
+    if mode != "reset_pre":
+        asm += f"""
+    ldi  r31.w2, {w2(RESET_CLR4)}
+    nop
+    nop
+    nop
+    nop
+    ldi  r11, 0
+""" + drain_asm("c") + """
+    mov  r14, r11
+    mov  r15, r31
+"""
+    return asm + "    halt\n"
+
+
+Q2_CASES = [
+    # mode, at, B bytes, RX_CRC events, source case of the board probe
+    ("idle", 0, 128, 0),            # Q2_IDLE_CTRL (pins unchanged behaviour)
+    ("reset_idle", 0, 128, 0),      # Q2_RESET_CLR_IDLE_CTRL (pins)
+    ("reset_pre", 0, None, 0),      # Q2_RESET_CLR_PRE_CTRL (pins)
+    ("preamble", 0, 128, 0),        # Q2_LAND_PREAMBLE
+    ("first", 2, 128, 1),           # Q2_LAND_FIRST
+    ("middle", 60, 128, 1),         # Q2_LAND_MIDDLE
+    ("last", 120, 128, 1),          # Q2_LAND_LAST
+]
+
+
+@pytest.mark.parametrize("pru", [0, 1])
+@pytest.mark.parametrize("mode,at,b_bytes,crc_events", Q2_CASES)
+def test_icssg_late_eof_clr_raises_rx_crc_from_the_sfd_on(sim_config, pru, mode, at,
+                                                          b_bytes, crc_events):
+    sim, core = icssg_sim(sim_config, pru)
+    port = sim.mii_rt.port(pru)
+    port.inject_frame(H.payload(60))                              # A, 64 bytes
+    port.inject_frame(H.payload(124, seed=5),                     # B, 128 bytes
+                      ifg_bytes=300 if mode == "idle" or mode == "reset_idle" else 12)
+    port.inject_frame(H.payload(60, seed=9))                      # C, 64 bytes
+    assert core.load_asm(q2_asm(mode, at)) == []
+    core.pc = 0
+    core.run(max_steps=200_000)
+    assert core.halted
+    regs = core.registers.regs
+    assert sim.intc.raised.count(36 + 12 * pru) == crc_events
+    if mode in ("first", "middle", "last"):
+        assert at <= regs[16] <= at + 1              # bytes popped when the clear landed
+    if b_bytes is not None:
+        assert regs[12] == b_bytes                   # the marked frame arrives whole
+        assert regs[13] & FLAGS == 0x08700000        # as a good frame: no ERROR_CRC
+        assert regs[14] == 64                        # and the receiver goes on
+        assert regs[15] & FLAGS == 0x08700000
+    else:
+        assert regs[12] == 64                        # B aborted, C follows
+
+
+@pytest.mark.parametrize("pru", [0, 1])
+def test_icssg_late_eof_clr_with_l2_on_is_not_modelled_open(sim_config, pru):
+    # Q2 with L2 on had no verdict on the board (two runs disagreed).  The model
+    # leaves L2 mode alone: a mid-frame clear marks nothing.  Pins the open case.
+    sim, core = icssg_sim(sim_config, pru, l2=True)
+    port = sim.mii_rt.port(pru)
+    port.inject_frame(H.payload(60))
+    port.inject_frame(H.payload(124, seed=5))
+    H.run_until(core, lambda: H.r31(core) & H.RX_EOF)
+    sim.mii_rt.rx[pru].l2_done()
+    H.cmd_settled(core, H.SOF_CLR | H.SFD_CLR | H.EOF_CLR)
+    # Changed: the wait was for R31 RX_SFD, which is not in R31 with RX L2 on
+    # on an LP-AM243 (MEASURED); the receiver state says the same thing.
+    H.run_until(core, lambda: sim.mii_rt.rx[pru].state == "data")
+    H.run(core, 16 * 60)
+    H.cmd(core, H.EOF_CLR)
+    H.run_until(core, lambda: H.r31(core) & H.RX_EOF)
+    assert sim.intc.raised.count(36 + 12 * pru) == 0
+
+
+# ---- Q3: the receive error register (0x32050 / 0x32054) ---------------------
+
+def q3_asm(pru, n_frame2_bytes=1):
+    off = 0x50 + 4 * pru
+    return "    ldi32 r26, 0x00032000\n    ldi r0, 0\n" + f"""
+    sbbo &r0, r26, {off}, 4
+    lbbo &r1, r26, {off}, 4
+    ldi  r11, 0
+""" + drain_asm("a") + f"""
+    lbbo &r2, r26, {off}, 4
+    ldi  r31.w2, {w2(RESET_CLR4)}
+    nop
+    nop
+    nop
+    nop
+    ldi  r11, 0
+""" + drain_asm("b") + f"""
+    mov  r3, r31
+    lbbo &r4, r26, {off}, 4
+    sbbo &r0, r26, {off}, 4
+    lbbo &r5, r26, {off}, 4
+    sbbo &r4, r26, {off}, 4
+    lbbo &r6, r26, {off}, 4
+    halt
+"""
+
+
+@pytest.mark.parametrize("pru", [0, 1])
+@pytest.mark.parametrize("n,bit", [(44, 0x4), (1526, 0x8), (60, 0)])
+def test_icssg_rx_err_bits_are_sticky_and_write_one_clears(sim_config, pru, n, bit):
+    # Board: the too-short (bit 2) and too-long (bit 3) bits of MII_RT_RX_ERRn
+    # stay set over a reset with all *_CLR bits and over the next good frame,
+    # writing 0 leaves them, writing the set bits clears them, and the good
+    # frame is not marked in R31.  A good frame sets nothing (n = 60).
+    sim, core = icssg_sim(sim_config, pru)
+    port = sim.mii_rt.port(pru)
+    port.inject_frame(H.payload(n))
+    port.inject_frame(H.payload(60, seed=9))
+    assert core.load_asm(q3_asm(pru)) == []
+    core.pc = 0
+    core.run(max_steps=400_000)
+    assert core.halted
+    r = core.registers.regs
+    assert r[1] == 0                      # before the first frame
+    assert r[2] == bit                    # after it
+    assert r[3] & (H.RX_ERROR | H.MAX_FRM | H.MIN_FRM) == 0    # good frame unmarked
+    assert r[4] == bit                    # after the reset and the good frame
+    assert r[5] == bit                    # write 0 leaves it
+    assert r[6] == 0                      # write 1 clears it
+
+
+def test_icssg_rx_err_write_one_clears_only_the_bits_written(sim_config):
+    sim, core = icssg_sim(sim_config)
+    cfg = sim.mii_rt.config
+    cfg.set_rx_err(0, 0xC)
+    H.write_word(sim, H.MII_RT_CFG + 0x50, 0x4)
+    assert H.read_word(sim, H.MII_RT_CFG + 0x50) == 0x8
+    H.write_word(sim, H.MII_RT_CFG + 0x50, 0x0)
+    assert H.read_word(sim, H.MII_RT_CFG + 0x50) == 0x8
+
+
+def test_icssm_rx_err_register_is_set_by_a_runt_and_write_1_to_clear(sim_config):
+    # SPRUIV7D ICSSM RX_ERR0 (R/W1C, INFERRED for AM261x): replaces the old
+    # plain-storage behaviour of these words.
+    sim, core = H.make(sim_config, "am261x")
+    sim.mii_rt.port(0).inject_frame(bytes(40))
+    H.collect_r31(core)
+    assert H.read_word(sim, H.MII_RT_CFG + 0x50) == 0x4
+    H.write_word(sim, H.MII_RT_CFG + 0x50, 0x1)
+    assert H.read_word(sim, H.MII_RT_CFG + 0x50) == 0x4
+    H.write_word(sim, H.MII_RT_CFG + 0x50, 0x4)
+    assert H.read_word(sim, H.MII_RT_CFG + 0x50) == 0
+
+
+def test_icssg_step_back_restores_the_rx_err_bit(sim_config, monkeypatch):
+    from ui import server
+    sim, core = icssg_sim(sim_config)
+    monkeypatch.setattr(server, "sim", sim)
+    sim.mii_rt.port(0).inject_frame(H.payload(44))            # runt
+    snap = server._snapshot("pru0")                           # before the frame
+    H.collect_r31(core)
+    assert H.read_word(sim, H.MII_RT_CFG + 0x50) == 0x4
+    server._restore("pru0", snap)
+    assert H.read_word(sim, H.MII_RT_CFG + 0x50) == 0
+    H.collect_r31(core)
+    assert H.read_word(sim, H.MII_RT_CFG + 0x50) == 0x4

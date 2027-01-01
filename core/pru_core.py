@@ -180,6 +180,40 @@ class PRUCore:
     # Public API
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _operand_key(opcode: str, index: int, op):
+        """Normalize an operand for program-identity comparison.
+
+        Resolved labels execute identically to their target immediate address
+        except in the LBCO/SBCO constant-table slot (operand 1), where ``cN``
+        names resolve via the constant table rather than as raw addresses.
+        """
+        if opcode in ("LBCO", "SBCO") and index == 1:
+            name = op.name if isinstance(op, Label) else (op if isinstance(op, str) else None)
+            if name is not None:
+                m = re.match(r'^c(\d+)$', name, re.IGNORECASE)
+                if m:
+                    return ("cn", int(m.group(1)))
+            if isinstance(op, Immediate) and 0 <= op.value <= 31:
+                return ("cn", op.value)
+        if isinstance(op, Label) and op.resolved_addr >= 0:
+            return Immediate(op.resolved_addr)
+        return op
+
+    @classmethod
+    def _program_key(cls, instructions: list[Instruction]) -> list[tuple]:
+        return [
+            (
+                inst.address,
+                inst.opcode,
+                tuple(
+                    cls._operand_key(inst.opcode, idx, op)
+                    for idx, op in enumerate(inst.operands)
+                ),
+            )
+            for inst in instructions
+        ]
+
     def load_asm(self, source: str, include_paths: list[str] | None = None) -> list[str]:
         """Parse assembly source and load instructions.
 
@@ -187,13 +221,23 @@ class PRUCore:
 
         Loading installs instructions only: halted, pc, loop state and
         registers are left as they were, so reset() the core before running a
-        newly loaded program. A successful load drops the recorded fault; a
-        failed parse leaves the previous program and its fault in place.
+        newly loaded program. A successful load drops the recorded fault,
+        clears breakpoints when the loaded program differs from the currently
+        loaded one (including the first load), and keeps breakpoints when
+        reloading the same instruction list. A failed parse leaves the
+        previous program, its fault and its breakpoints in place.
         """
         errors: list[str] = []
         try:
-            self.instructions = self._parser.parse_text(source, include_paths)
+            instructions = self._parser.parse_text(source, include_paths)
+            same_program = (
+                bool(self.instructions)
+                and self._program_key(instructions) == self._program_key(self.instructions)
+            )
+            self.instructions = instructions
             self.fault = None  # a fault belongs to the program that raised it
+            if not same_program:
+                self.breakpoints.clear()  # breakpoints belong to the loaded program
         except Exception as exc:  # noqa: BLE001
             errors.append(str(exc))
         return errors
@@ -206,8 +250,11 @@ class PRUCore:
 
         Loading installs instructions only: halted, pc, loop state and
         registers are left as they were, so reset() the core before running a
-        newly loaded program. A successful load drops the recorded fault; a
-        failed load leaves the previous program and its fault in place.
+        newly loaded program. A successful load drops the recorded fault,
+        clears breakpoints when the loaded program differs from the currently
+        loaded one (including the first load), and keeps breakpoints when
+        reloading the same instruction list. A failed load leaves the
+        previous program, its fault and its breakpoints in place.
         """
         from .disassembler import disassemble
         errors: list[str] = []
@@ -216,10 +263,16 @@ class PRUCore:
             instructions = disassemble(text_words, syms)
             if data_bytes:
                 self.memory.write(data_addr, data_bytes)
+            same_program = (
+                bool(self.instructions)
+                and self._program_key(instructions) == self._program_key(self.instructions)
+            )
             self.instructions = instructions
             # Store symbols as labels (name → addr) for the frontend
             self._parser.labels = {name: addr for addr, name in syms.items()}
             self.fault = None
+            if not same_program:
+                self.breakpoints.clear()
         except Exception as exc:  # noqa: BLE001
             errors.append(str(exc))
         return errors
@@ -466,12 +519,31 @@ class PRUCore:
         elif op == "LOOP":
             label, count_op = instr.operands
             count = self._read_operand(count_op)
+            if isinstance(count_op, Register):
+                # PRU Assembly Instruction User Guide (SPRUIJ2), Hardware
+                # Loop Assist (LOOP): "When the loop count is set from a
+                # register, only the 16 LS bits are used (regardless of the
+                # field size)." Immediate counts are not masked. An immediate
+                # count of 0 is accepted here but cannot be assembled for
+                # silicon, whose immediate range is 1-256.
+                count &= 0xFFFF
             end_addr = self._read_operand(label)
-            self.loop_state = LoopState(
-                count=count,
-                start_address=self.pc + 1,
-                end_address=end_addr,
-            )
+            if count == 0:
+                # SPRUIJ2, Hardware Loop Assist (LOOP): "If this 16-bit value
+                # is zero, the instruction jumps directly to the end of
+                # loop." Continue at the end label instead of running the
+                # body once. The LOOP keeps its one-cycle cost and the skip
+                # adds none; that cost is an assumption, not checked on
+                # silicon. No LoopState is created and any enclosing loop's
+                # state is left intact.
+                self.pc = end_addr
+                branch_taken = True
+            else:
+                self.loop_state = LoopState(
+                    count=count,
+                    start_address=self.pc + 1,
+                    end_address=end_addr,
+                )
 
         # ---- Memory ------------------------------------------------------
         elif op == "LBBO":
@@ -573,7 +645,7 @@ class PRUCore:
                 self._note_unsupported_xfr("XIN", device_id, start_reg, start_byte, length)
                 self._write_registers_from_bytes(start_reg, bytes(length), start_byte)
             elif self.xfr.xfr_shift_en and device_id in (SPAD_BANK0, SPAD_BANK1, SPAD_BANK2):
-                self._xin_shifted(device_id, start_reg, length)
+                self._xin_shifted(device_id, start_reg, length, start_byte)
             else:
                 if not self.xfr.supports(device_id):
                     self._note_unsupported_xfr("XIN", device_id, start_reg, start_byte, length)
@@ -599,7 +671,7 @@ class PRUCore:
             elif device_id not in self.capabilities.broadside_ids:
                 self._note_unsupported_xfr("XOUT", device_id, start_reg, start_byte, length)
             elif self.xfr.xfr_shift_en and device_id in (SPAD_BANK0, SPAD_BANK1, SPAD_BANK2):
-                self._xout_shifted(device_id, start_reg, length)
+                self._xout_shifted(device_id, start_reg, length, start_byte)
             else:
                 if not self.xfr.supports(device_id):
                     self._note_unsupported_xfr("XOUT", device_id, start_reg, start_byte, length)
@@ -629,7 +701,7 @@ class PRUCore:
                 self._note_unsupported_xfr("XCHG", device_id, start_reg, start_byte, length)
                 self._write_registers_from_bytes(start_reg, bytes(length), start_byte)
             elif self.xfr.xfr_shift_en and device_id in (SPAD_BANK0, SPAD_BANK1, SPAD_BANK2):
-                self._xchg_shifted(device_id, start_reg, length)
+                self._xchg_shifted(device_id, start_reg, length, start_byte)
             else:
                 if not self.xfr.supports(device_id):
                     self._note_unsupported_xfr("XCHG", device_id, start_reg, start_byte, length)
@@ -975,38 +1047,55 @@ class PRUCore:
     # When XFR_SHIFT_EN is set, each register word is mapped to bank
     # position (reg + R0[4:0]) % 30.  SPAD banks hold R0–R29 (30 regs,
     # no R30/R31), so the modulus wraps within 30 not 32.
+    #
+    # Measured on AM335x (PRU0, scratchpad bank 10, shift 4, 3 runs): a byte
+    # keeps its position within the word, so &r5.b1 goes to byte 1 of slot 9;
+    # a transfer that runs past a register's end continues at byte 0 of the
+    # next register's slot, wrapping from slot 29 to slot 0; and R0[4:0] is
+    # read once, before the transfer, so XIN into R0 does not change the
+    # shift of the words after it.
 
     _SPAD_BANK_SIZE = 30  # registers per bank (R0–R29)
 
-    def _xfr_bank_offset(self, reg: int) -> int:
-        """Return the shifted bank byte offset for *reg* using R0[4:0]."""
+    def _shifted_chunks(self, start_reg: int, start_byte: int,
+                        length: int) -> list[tuple[int, int, int, int]]:
+        """Split a shifted transfer at word boundaries.
+
+        Returns (register, byte in register, bank byte offset, byte count)
+        for each piece, with the shift taken from R0[4:0] before any of
+        them moves.
+        """
         shift = self.registers.regs[0] & 0x1F
-        return ((reg + shift) % self._SPAD_BANK_SIZE) * 4
+        chunks = []
+        pos = start_reg * 4 + start_byte
+        # The register helpers stop at R31, so bytes past it move nothing;
+        # stopping there also bounds a register-supplied length.
+        end = min(pos + length, 32 * 4)
+        while pos < end:
+            reg, byte = divmod(pos, 4)
+            count = min(4 - byte, end - pos)
+            slot = (reg + shift) % self._SPAD_BANK_SIZE
+            chunks.append((reg, byte, slot * 4 + byte, count))
+            pos += count
+        return chunks
 
-    def _xout_shifted(self, device_id: int, start_reg: int, length: int) -> None:
-        num_regs = (length + 3) // 4
-        for i in range(num_regs):
-            reg = start_reg + i
-            word_len = min(4, length - i * 4)
-            data = self._read_registers_to_bytes(reg, word_len)
-            self.xfr.xout(device_id, self._xfr_bank_offset(reg), data)
+    def _xout_shifted(self, device_id: int, start_reg: int, length: int,
+                      start_byte: int) -> None:
+        for reg, byte, offset, count in self._shifted_chunks(start_reg, start_byte, length):
+            data = self._read_registers_to_bytes(reg, count, byte)
+            self.xfr.xout(device_id, offset, data)
 
-    def _xin_shifted(self, device_id: int, start_reg: int, length: int) -> None:
-        num_regs = (length + 3) // 4
-        for i in range(num_regs):
-            reg = start_reg + i
-            word_len = min(4, length - i * 4)
-            data = self.xfr.xin(device_id, self._xfr_bank_offset(reg), word_len)
-            self._write_registers_from_bytes(reg, data)
+    def _xin_shifted(self, device_id: int, start_reg: int, length: int,
+                     start_byte: int) -> None:
+        for reg, byte, offset, count in self._shifted_chunks(start_reg, start_byte, length):
+            self._write_registers_from_bytes(reg, self.xfr.xin(device_id, offset, count), byte)
 
-    def _xchg_shifted(self, device_id: int, start_reg: int, length: int) -> None:
-        num_regs = (length + 3) // 4
-        for i in range(num_regs):
-            reg = start_reg + i
-            word_len = min(4, length - i * 4)
-            data = self._read_registers_to_bytes(reg, word_len)
-            old_data = self.xfr.xchg(device_id, self._xfr_bank_offset(reg), data)
-            self._write_registers_from_bytes(reg, old_data)
+    def _xchg_shifted(self, device_id: int, start_reg: int, length: int,
+                      start_byte: int) -> None:
+        for reg, byte, offset, count in self._shifted_chunks(start_reg, start_byte, length):
+            data = self._read_registers_to_bytes(reg, count, byte)
+            old_data = self.xfr.xchg(device_id, offset, data)
+            self._write_registers_from_bytes(reg, old_data, byte)
 
     # ------------------------------------------------------------------
     # MVI helpers (register file indirect)

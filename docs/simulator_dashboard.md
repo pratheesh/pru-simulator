@@ -168,7 +168,10 @@ Changing this selector does not enable the core for execution or move the
 Source/Registers inspector. Use **CORES → Use** when that core must run.
 Selecting a core through Telemetry or clicking its name in CORES also opens
 that core's editor. The Load into value always names the target for
-**Load & Assemble** and imported ELF files.
+**Load & Assemble** and imported ELF files. Loading a different program clears
+that core's breakpoints (including any set before the first load) while leaving
+other cores' breakpoints untouched; reloading the same program or failing to
+load keeps existing breakpoints.
 
 Closing a file with **×** closes it only in the selected core's editor. Other
 cores keep their files and unsaved text, even when the file names are equal.

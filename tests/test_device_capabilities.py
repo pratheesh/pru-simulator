@@ -21,12 +21,14 @@ def test_capability_query(target, icssg):
     assert caps.rtu is icssg
     assert caps.tx_pru is icssg
     assert caps.icssg_pwm is icssg
-    icssm_ids = {0, 1, 10, 11, 12, 20, 21, 40, 0x60, 0x61, 0x62, 0x63}
+    # 22 (RX_L2_DONE) is not in SPRUJB6B Table 7-35; an LP-AM261 answers it
+    # (MEASURED).  Changed: ICSSM used to have no ID 22.
+    icssm_ids = {0, 1, 10, 11, 12, 20, 21, 22, 40, 0x60, 0x61, 0x62, 0x63}
     if icssg:
         # Typed from SPRUIM2J Table 6-60 (decimal IDs unprefixed) plus 0x54;
         # deliberately not derived from the implementation's own constants.
         table_6_60_extra = {
-            2, 8, 9, 15, 22, 30, 31, 32, 33, 34, 35, 38, 39, 47, 48, 49,
+            2, 8, 9, 15, 30, 31, 32, 33, 34, 35, 38, 39, 47, 48, 49,
             0x50, 0x51, 0x52, 0x53, 0x54, 0x58, 0x59, 0x64,
             0x70, 0x71, 0x72, 0x90, 0xA0, 0xA1, 0xA2, 0xF0,
         }
@@ -49,7 +51,9 @@ def test_icssm_has_only_prus_and_listed_accelerators(sim_config, target):
     for core in sim.cores.values():
         # IDs 20/21 are the RX L2 banks and 40 the TX L2 FIFO, modelled by mii_rt
         # (docs/device_capabilities.md).
-        assert set(core.accelerators) == {0, 1, 20, 21, 40, 0x60, 0x61, 0x62, 0x63}
+        # Changed: ID 22 (RX_L2_DONE) joins them: an LP-AM261 answers it (MEASURED).
+        ids = {0, 1, 20, 21, 22, 40, 0x60, 0x61, 0x62, 0x63}
+        assert set(core.accelerators) == ids
         assert core.task_ring is None
 
 

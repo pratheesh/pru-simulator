@@ -72,6 +72,14 @@ def cmd(core, value):
     core.io_port.write_r31(value)
 
 
+def cmd_settled(core, value):
+    """An R31 command, then the cycles a clear takes to show in R31 on ICSSG
+    (measured on an LP-AM243: the third instruction after the write reads the
+    flags cleared).  On ICSSM the clear is immediate and the wait is harmless."""
+    cmd(core, value)
+    run(core, 3)
+
+
 def collect_r31(core, limit=3_000_000):
     """Firmware-style R31 receive: pop one or two bytes at a time until the
     frame has ended and the FIFO is empty.  Returns (bytes, OR of flag bits)."""

@@ -70,6 +70,7 @@ class TxFrame:
     error_nibble: bool = False          # TX_ERROR_NIBBLE: extra 0x0 nibble sent
     crc_err_byte: bool = False          # TX_CRC_ERR appended 0xA5
     rx_err: bool = False                # forwarded frame cut at an RX_ERR byte
+    ended_empty: bool = False           # older part: FIFO ran empty, frame closed there
 
     @property
     def preamble_len(self) -> int:
@@ -134,11 +135,24 @@ class TxPath:
         return bool(self.txcfg & K.TXCFG_PRE_TX_AUTO_SEQUENCE)
 
     @property
+    def older_part(self) -> bool:
+        """Older PRU-ICSS profile (docs/mii_rt_tx_older_pru_icss.md)."""
+        return self.mii.tx_profile == K.TX_PROFILE_AM335X
+
+    @property
+    def l1_capacity(self) -> int:
+        return K.TX_L1_FIFO_BYTES_AM335X if self.older_part else K.TX_L1_FIFO_BYTES
+
+    @property
     def l2_enabled(self) -> bool:
+        if self.older_part:
+            return False                  # no TX L2 stage, no ICSS_G_CFG
         return bool(self.config.g_cfg() & K.G_CFG_TX_L2_EN)
 
     @property
     def l1_enabled(self) -> bool:
+        if self.older_part:
+            return True
         return bool(self.config.g_cfg() & K.G_CFG_TX_L1_EN)
 
     @property
@@ -237,7 +251,7 @@ class TxPath:
         if is_byte:
             self.tx_eof_flag = False      # cleared "when new data is first loaded"
         if direct or not self.l2_enabled:
-            if is_byte and self.l1_bytes >= K.TX_L1_FIFO_BYTES:
+            if is_byte and self.l1_bytes >= self.l1_capacity:
                 self._overflow()
                 return False
             self.l1.append(item)
@@ -257,7 +271,7 @@ class TxPath:
         self._event(K.EVENT_TX_OVERFLOW)
 
     def _drain_l2(self) -> None:
-        while self.l2 and (self.l2[0][0] != "b" or self.l1_bytes < K.TX_L1_FIFO_BYTES):
+        while self.l2 and (self.l2[0][0] != "b" or self.l1_bytes < self.l1_capacity):
             item = self.l2.popleft()
             if item[0] == "b":
                 self.l2_bytes -= 1
@@ -523,12 +537,14 @@ class TxPath:
         return (self.cur is not None or self.frame_open or rx_active
                 or any(i[0] == "b" for i in self.l1) or bool(self.l2))
 
-    def _finish(self, end: Fraction, aborted=False, underflow=False, eof_flags=None) -> None:
+    def _finish(self, end: Fraction, aborted=False, underflow=False, eof_flags=None,
+                ended_empty=False) -> None:
         fr = self.cur
         fr.end_ns = end
         fr.wire = bytes(self._wire)
         fr.aborted = aborted
         fr.underflow = underflow
+        fr.ended_empty = ended_empty
         if eof_flags:
             fr.error_nibble = bool(eof_flags.get("error_nibble"))
             fr.crc_err_byte = bool(eof_flags.get("crc_err"))
@@ -607,7 +623,13 @@ class TxPath:
                 break
             head = self.l1[0] if self.l1 else None
             if head is None or head[2] > slot:
-                self._finish(slot, underflow=True)
+                if self.older_part:
+                    # Older part: the frame ends when the FIFO runs empty; the
+                    # firmware sends no TX_EOF (docs/mii_rt_tx_older_pru_icss.md
+                    # rows 11, 13).  Data that comes later starts a new frame.
+                    self._finish(slot, ended_empty=True)
+                else:
+                    self._finish(slot, underflow=True)
                 continue
             if head[0] == "eof":
                 self.l1.popleft()
@@ -621,6 +643,8 @@ class TxPath:
         self._update_level()
 
     def _update_level(self) -> None:
+        if self.older_part:
+            return                        # no TX_FIFO_LEVEL register on this part
         nibbles = min(2 * (self.l1_bytes + self.l2_bytes), 0xFF)
         if nibbles != self._level:
             self._level = nibbles

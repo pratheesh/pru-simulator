@@ -232,3 +232,12 @@ PREAMBLE_COUNT = 7
 TX_CRC_ERR_BYTE = 0xA5             # Table 6-144 bit 31: byte added to break a valid FCS
 # TX_CRC0/1 are only valid 6 clocks after TX_CRC_HIGH (Table 14-11307).
 TX_CRC_VALID_CYCLES = 6
+
+# ---- Older PRU-ICSS transmit profile ("am335x") -------------------------------
+# Evidence and open questions: docs/mii_rt_tx_older_pru_icss.md.
+TX_PROFILE_DEFAULT = "default"
+TX_PROFILE_AM335X = "am335x"
+TX_PROFILES = (TX_PROFILE_DEFAULT, TX_PROFILE_AM335X)
+TX_L1_FIFO_BYTES_AM335X = 64       # SPRUH73Q 4.4.6.2.4: "stores up to 64 bytes"
+# SPRUH73Q Table 4-251: bits 10-15 (ESC_ERR, 32_MODE_EN, IPG_WIRE_CLK_EN) reserved.
+TXCFG_MASK_AM335X = (0xF | (0x3 << 8) | (0x3FF << 16) | (0x7 << 28))

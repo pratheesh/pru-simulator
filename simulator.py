@@ -160,7 +160,8 @@ class ConstantTableRegisterRegion(MemoryRegion):
 class Simulator:
     """Orchestrates ICSSG cores sharing memory, XFR, and one IEP timer."""
 
-    def __init__(self, config_path: str = "memory.cfg"):
+    def __init__(self, config_path: str = "memory.cfg", *,
+                 mii_tx_profile: str = "default"):
         self.xfr = XFRBus()
         self.memory = self._load_memory(config_path)
         self.constant_table = self._load_constants(config_path)
@@ -284,7 +285,7 @@ class Simulator:
         # real INTC replaces this one registration line.
         self.intc = NullIntc()
         self.mii_rt = MiiRt("icssg" if self.capabilities.rtu else "icssm",
-                            intc=self.intc)
+                            intc=self.intc, tx_profile=mii_tx_profile)
         for region in self.mii_rt.regions():
             self.memory.add_region(region)
         for index, name in enumerate(core_order):

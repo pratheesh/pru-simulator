@@ -79,9 +79,14 @@ class _Block(MemoryRegion):
 class MiiRtConfig:
     """The two register windows plus typed accessors for the RX path."""
 
-    def __init__(self, device: str, on_change=None) -> None:
+    def __init__(self, device: str, on_change=None, tx_profile: str = K.TX_PROFILE_DEFAULT) -> None:
         g_reset = K.G_CFG_RESET_ICSSG if device == "icssg" else K.G_CFG_RESET
-        self.cfg = _Block("MII_RT_CFG", K.MII_RT_CFG_BASE, K.MII_RT_CFG_SIZE, _CFG_REGS,
+        regs = dict(_CFG_REGS)
+        if tx_profile == K.TX_PROFILE_AM335X:
+            # Older part: three TXCFG bits are reserved (SPRUH73Q Table 4-251).
+            for off in K.TXCFG_OFFSET:
+                regs[off] = (K.TXCFG_MASK_AM335X, regs[off][1])
+        self.cfg = _Block("MII_RT_CFG", K.MII_RT_CFG_BASE, K.MII_RT_CFG_SIZE, regs,
                          on_change=on_change)
         self.gcfg = _Block("MII_G_RT_CFG", K.MII_G_CFG_BASE, K.MII_G_CFG_SIZE,
                            {K.ICSS_G_CFG_OFFSET: (0xFFFFFFFF, g_reset)})

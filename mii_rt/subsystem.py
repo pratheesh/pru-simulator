@@ -20,16 +20,21 @@ logger = logging.getLogger(__name__)
 class MiiRt:
     """MII_RT: two ports, two RX paths (PRU0 / PRU1), two TX paths (TX0 / TX1)."""
 
-    def __init__(self, target_family: str = "icssg", intc=None) -> None:
+    def __init__(self, target_family: str = "icssg", intc=None,
+                 tx_profile: str = K.TX_PROFILE_DEFAULT) -> None:
         if target_family not in ("icssg", "icssm"):
             raise ValueError("target_family must be 'icssg' or 'icssm'")
+        if tx_profile not in K.TX_PROFILES:
+            raise ValueError(f"tx_profile must be one of {K.TX_PROFILES}")
         self.family = target_family
+        self.tx_profile = tx_profile
         self.intc = intc if intc is not None else NullIntc()
         self.core_clock_mhz = 200.0
         self.cores: list = []
         self.diagnostics: list[str] = []
         self.tx_sinks: list = []          # callables(TxFrame) run when a frame ends
-        self.config = MiiRtConfig(target_family, on_change=self._cfg_changed)
+        self.config = MiiRtConfig(target_family, on_change=self._cfg_changed,
+                                 tx_profile=tx_profile)
         self.ports = (MiiPort(0), MiiPort(1))
         self.rx = (RxPath(0, self.config, self.ports, self.intc, device=target_family),
                    RxPath(1, self.config, self.ports, self.intc, device=target_family))

@@ -211,21 +211,33 @@ def test_firmware_supplied_preamble_and_crc_starts_after_sfd(sim_config):
     assert f.fcs_good
 
 
-def test_auto_preamble_uses_l1_space(sim_config):
+# L1 depth with TX L2 off and TX_ENABLE off.  The TRM says 40 bytes, preamble
+# included.  Measured on an LP-AM243 (ICSSG): the overflow event comes on the 40th
+# byte pushed and TX_FIFO_LEVEL then reads 78 nibbles, so 39 bytes are held.  The
+# ICSSM parts (AM261x) are not measured and keep the 40 bytes of the TRM.
+L1_PUSH_CAPACITY = {"am243x": 39, "am261x": 40}
+
+
+@pytest.mark.parametrize("target", H.TARGETS)
+def test_auto_preamble_uses_l1_space(sim_config, target):
     # "enabling this option does fill the TX FIFO with the preamble length":
-    # with TX disabled 8 + 32 bytes fit in the 40-byte L1, the 33rd data byte
-    # overflows (event PORT1_TX_OVERFLOW = 52).
-    sim, core = T.make_tx(sim_config, txcfg=T.AUTO_PRE)
-    T.push(core, body(32))
-    assert T.fifo_bytes(sim, 1) == 40 and sim.intc.raised == []
+    # the 8 preamble bytes count against the L1 depth, and the push that does not
+    # fit raises PORT1_TX_OVERFLOW = 52.
+    cap = L1_PUSH_CAPACITY[target]
+    sim, core = T.make_tx(sim_config, target, txcfg=T.AUTO_PRE)
+    T.push(core, body(cap - 8))
+    assert T.fifo_bytes(sim, 1) == cap and sim.intc.raised == []
     T.push(core, body(1))
     assert sim.intc.raised == [52]
+    assert T.fifo_bytes(sim, 1) == cap        # the byte that did not fit is not held
 
 
-def test_no_auto_preamble_gives_32_more_bytes(sim_config):
-    sim, core = T.make_tx(sim_config, txcfg=0)                 # nothing auto, TX disabled
-    T.push(core, body(40))
-    assert T.fifo_bytes(sim, 1) == 40 and sim.intc.raised == []
+@pytest.mark.parametrize("target", H.TARGETS)
+def test_no_auto_preamble_fills_the_l1_depth(sim_config, target):
+    cap = L1_PUSH_CAPACITY[target]
+    sim, core = T.make_tx(sim_config, target, txcfg=0)         # nothing auto, TX disabled
+    T.push(core, body(cap))
+    assert T.fifo_bytes(sim, 1) == cap and sim.intc.raised == []
     T.push(core, body(1))
     assert sim.intc.raised == [52]
 
@@ -418,10 +430,10 @@ def test_overflow_event_numbers_and_tx_reset_recovery(sim_config, pru):
     # Overflow: PORT1 = 52 / PORT0 = 40; recovery needs TX_RESET (6.4.11.2.4).
     sim, core = T.make_tx(sim_config, pru=pru, txcfg=T.AUTO_PRE)    # disabled: nothing drains
     port = T.tx_of(pru)
-    T.push(core, body(34))                                # 8 + 34 > 40
+    T.push(core, body(34))                                # 8 + 34 > 39 (LP-AM243 depth)
     assert sim.intc.raised == [{0: 40, 1: 52}[port]]
     T.push(core, body(2))
-    assert T.fifo_bytes(sim, port) == 40                  # refuses data until TX_RESET
+    assert T.fifo_bytes(sim, port) == 39                  # refuses data until TX_RESET
     H.cmd(core, T.TX_RESET)
     assert T.fifo_bytes(sim, port) == 0
     H.write_word(sim, H.MII_RT_CFG + T.TXCFG[port],
@@ -450,7 +462,10 @@ def test_tx_reset_aborts_a_frame_in_progress(sim_config):
     H.run(core, 100)
     f = sim.mii_rt.tx[1].frames[0]
     assert f.aborted and not f.underflow and 0 < len(f.wire) < 28
-    assert sim.intc.raised == []                          # a reset is not an underflow
+    # Measured on an LP-AM243 (ICSSG): a TX_RESET that cuts a frame on the wire
+    # raises the TX underflow event (PORT1 = 51); the frame is marked aborted only.
+    assert sim.intc.raised == [T.UNDERFLOW[1]]
+    assert sim.mii_rt.tx[1].underflow_events == 1
     # new data after the reset composes a new frame
     data = body(30, 11)
     send_r30(sim, core, data, 1)

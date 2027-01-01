@@ -217,7 +217,12 @@ TX_L2_CTRL_EOF_MCRC_REQ = 1 << 7   # R18[7]
 TX_L2_STATUS_COUNT_MASK = 0xFFF    # R19[11:0] TXL2ByteSentCount
 TX_L2_STATUS_OCC_SHIFT = 16        # R19[22:16] TXL2Occ, 64h = full
 TX_L2_FIFO_BYTES = 64              # 6.4.11.2.4 / 6.4.11.2.4.1.1.1
-TX_L1_FIFO_BYTES = 40              # 6.4.11.2.4: 40 bytes including preamble
+TX_L1_FIFO_BYTES = 40              # 6.4.11.2.4: 40 bytes including preamble (ICSSM)
+# Measured on an LP-AM243 (ICSSG), TX L2 off, R30/R31 pushes, TX_ENABLE off: the
+# overflow event comes on the 40th byte pushed (preamble included) and TX_FIFO_LEVEL
+# then reads 78 nibbles, so 39 bytes are held.  The TRM says 40.
+# docs/device_capabilities.md.
+TX_L1_FIFO_BYTES_ICSSG = 39
 
 # ---- INTC system events (SPRUIM2J Table 6-113, SPRUJB6 Table 7-67) -----------
 # PORT0_TX_UNDERFLOW 39, PORT0_TX_OVERFLOW 40, PORT1_TX_UNDERFLOW 51,

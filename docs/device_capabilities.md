@@ -133,7 +133,8 @@ TX L2 status (bytes sent, L2 occupancy in R19[22:16]; Tables 6-138 / 6-140). The
 model is in `mii_rt/tx_path.py` and `mii_rt/tx_l2.py` (SPRUIM2J 6.4.11.2.4,
 SPRUJB6 7.3.10.2.4):
 
-* TX L2 (64 B, `ICSS_G_CFG.TX_L2_EN`) and TX L1 (40 B, preamble included) FIFOs,
+* TX L2 (64 B, `ICSS_G_CFG.TX_L2_EN`) and TX L1 (40 B, preamble included; 39 B
+  on ICSSG for R30/R31 pushes with TX L2 off, as measured, see below) FIFOs,
   R30 + R31 `TX_PUSH8/16` (with TX mask and `TX_BYTE_SWAP`) or 32-bit pushes on
   R30 writes (`TX_32_MODE_EN`), `TX_EOF`, `TX_CRC_HIGH/LOW` (CRC32 insertion),
   `TX_ERROR_NIBBLE`, `TX_CRC_ERR`, `TX_RESET`, `TX_AUTO_PREAMBLE`, the
@@ -156,7 +157,8 @@ SPRUJB6 7.3.10.2.4):
   port that gave the SOF; if `RX_MUX_SEL` moves away mid-frame, the forwarded
   frame is truncated (it underflows once TX L1 is empty) and the connection
   closes at the unseen EOF, so the next frame is not joined to it.
-* Interpretations of the TRM, none checked on silicon:
+* Interpretations of the TRM, none checked on silicon (the parts that were
+  measured on an LP-AM243 are in the next subsection):
   * R31 `TX_EOF` also sets when a frame underflows or a `TX_ENABLE` clear cuts
     it. SPRUIM2J Table 6-129 ties the flag to TX_EN falling; it does not name
     these two cases.
@@ -184,9 +186,91 @@ SPRUJB6 7.3.10.2.4):
   lines are expected not to change during a frame).
 * Divergences the TRM text does not settle: the `TX_CRC0/1` bit layout (the model
   stores the FCS as the little-endian word of its four wire bytes),
-  `TX_FIFO_LEVEL0/1` (model: nibbles of L2 + L1), the 32/64-byte L2 watermark
+  `TX_FIFO_LEVEL0/1` (model: nibbles of L2 + L1; nibbles confirmed on an
+  LP-AM243 with TX L2 off), the 32/64-byte L2 watermark
   events (task-manager sources, not routed), the partial-mask data source for
   `TX_BYTE_SWAP` = 1 with `PUSH8`.
+
+### Transmit FIFO: what was measured on an LP-AM243
+
+Measured on an LP-AM243 (ICSSG1 slice 1, 100 Mbit/s PHY loopback, PRU at 200 MHz),
+firmware pushing through R30/R31 and reading the TX system events and
+`TX_FIFO_LEVEL`. Every result below was confirmed by a second run on the same board.
+AM64x has the same ICSSG by the documents; it is **inferred**, not measured.
+AM261x / AM263x (ICSSM) are **not measured**: the model keeps its earlier
+behaviour there. Tags: MEASURED = seen on the board, READ = from the TRM text,
+INFERRED = our reading of the two.
+
+| # | Property | Model now | Tag |
+|---|---|---|---|
+| 1 | TX L2 off, `TX_ENABLE` off, auto preamble: the overflow event comes on the 32nd data byte (after 31 pushes without event) and `TX_FIFO_LEVEL` then reads 78 nibbles | 39 bytes held, 32nd data byte raises the event and is not held | MEASURED (event, count, level) |
+| 2 | Same without auto preamble: the event comes on the 40th byte (after 39 pushes), level 78 nibbles | same 39 bytes | MEASURED |
+| 3 | The TRM says the TX L1 FIFO holds 40 bytes including the preamble | 40 stays for ICSSM, for the TX L2 stage and for the direct connection (not measured) | READ (6.4.11.2.4) |
+| 4 | A `TX_RESET` while a frame is on the wire (level still above 0, no natural underflow possible in the time) raises the TX underflow event; with an earlier underflow event cleared first, it is raised again | ICSSG: event raised and counted, the frame is marked aborted (not `underflow`) | MEASURED |
+| 5 | `TX_RESET` in idle raises no event | unchanged | MEASURED |
+| 6 | Unchanged and confirmed: a frame that runs the FIFO empty raises the underflow event with `TX_FIFO_LEVEL` 0; data pushed after an underflow makes a new frame with a fresh preamble, with or without a `TX_RESET` in between | unchanged | MEASURED |
+
+How the count in rows 1 and 2 is read: the firmware counts the pushes that came
+back with no event in the TX_OVERFLOW status bit, so the count is the number of
+pushes before the one that raised it. An event that arrives late could only
+raise that count, never lower it. The level of 78 nibbles (39 bytes) was read
+after the event with `TX_ENABLE` off, so nothing drained in between. Two
+readings fit "event on the 40th byte": (a) 39 bytes fit and the 40th does not,
+(b) 40 fit and the event comes one byte early. The level of 78 rather than 80
+favours (a), and the model follows (a), so software sees the measured event,
+count and level. The data do not show whether the 40th byte is lost or held
+somewhere outside the counted FIFO: its content was never read back
+(INFERRED from the level, not measured). For the L2-off, `TX_ENABLE`-off case
+software sees the same thing in both readings.
+
+`TX_ENABLE` on, pushes paced by the PRU loop (overflow while the wire drains):
+the board gave 78 pushes before the event, with the level at 76 nibbles (38
+bytes). The model gives 71 pushes and the same level of 76. That is 48 bytes
+drained on the board and 41 in the model over the push loop. The loop time per
+push (the INTC status read on silicon), the start delay from `TX_ENABLE` to the
+first wire byte, and the drain rate all enter this number, and the data separate
+none of them; nothing was tuned to reach 78. This stays a known difference.
+
+Not measured (the model is unchanged; these are not claims about silicon):
+
+* The L1 depth with TX L2 on, and on the direct RX -> TX connection (kept at 40).
+* The L1 depth on ICSSM (AM261x / AM263x), and the effect of `TX_RESET` on a
+  live frame there (no underflow event raised).
+* A `TX_RESET` with data queued and `TX_ENABLE` off, and a `TX_ENABLE` clear
+  that cuts a frame: neither raises an event in the model.
+* The content of the byte that raises the overflow event.
+
+### TX L2 enabled: open, not modelled
+
+With `ICSS_G_CFG.TX_L2_EN` = 1 and `TX_L1_EN` = 1 the board showed this: 160 bytes
+pushed through R30/R31 raised no overflow event, `TX_FIFO_LEVEL` stayed 0, and
+with `TX_ENABLE` on and an unfinished frame no underflow event came either
+(MEASURED). With `TX_L1_EN` = 0 and `TX_L2_EN` = 1 (the SDK MII setting) the
+pushes were also not held and raised no event; the model already agrees there
+(it drops them). For `TX_L1_EN` = 1 the model still predicts an overflow after
+96 / 104 bytes and an underflow, so these three cases (L2 on, with and without
+auto preamble, and the underflow fill with L2 on) **differ from the board and
+are left open on purpose**.
+
+What the TRM says (READ, SPRUIM2J 6.4.11.2.4.1.1 and Figure 6-95): the PRU feeds
+the TX L1 FIFO with R30 and the R31 command interface; the TX L2 FIFO is filled
+through `XOUT` to ID 40 (32 bytes per cycle, Tables 6-138 to 6-140); the CRC
+options 2 and 3 of Table 6-128 are "only valid when TX L2 is disabled". The text
+does not say where an R30/R31 push goes while `TX_L2_EN` is 1.
+
+What it may mean (INFERRED, not decided): with TX L2 on, R30/R31 pushes do not
+reach either FIFO (which would explain no event, level 0 and no frame), or they
+reach a path that the level register and the events do not cover. The measurement firmware never
+checked that a frame leaves the port in that mode.
+
+Smallest test that would decide it: with `TX_L2_EN` = 1 and `TX_ENABLE` on, push
+one complete frame (preamble, data, CRC, `TX_EOF`) through R30/R31 and look at
+the PHY-loopback receive side. If a frame arrives, the pushes reach the wire and
+the level/event readings need another explanation; if nothing arrives, the
+pushes are discarded and the model should drop them in that mode. The same
+frame through `XOUT` 40 is the control (the L2 stage must deliver it), and
+reading `TXL2Occ` (R19[22:16]) after the `XOUT` pushes gives the L2 depth.
+AM64x is inferred as above.
 
 R30 and R31 belong to the MII_RT only while `GPCFG` PRU_GP_MUX_SEL is 2h (MII);
 in that mode R30[25] is the TX mask, so it no longer enables the sigma-delta

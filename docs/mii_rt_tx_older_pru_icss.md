@@ -22,7 +22,7 @@ No board capture was used for this note: everything below is READ or INFERRED.
 
 | # | Property | Older part (AM335x class) | Newer parts (model default) | Source | Tag |
 |---|---|---|---|---|---|
-| 1 | TX FIFO size | One TX L1 FIFO of 64 bytes | TX L1 40 bytes (incl. preamble) + TX L2 64 bytes | SPRUH73 l.14448 "64-byte TX L1 FIFO", l.15207 "stores up to 64 bytes", l.15346 "FIFO 64 bytes" | READ |
+| 1 | TX FIFO size | One TX L1 FIFO of 64 bytes | TX L1 40 bytes (incl. preamble; measured 39 for R30/R31 pushes with TX L2 off on an ICSSG part, see device_capabilities.md) + TX L2 64 bytes | SPRUH73 l.14448 "64-byte TX L1 FIFO", l.15207 "stores up to 64 bytes", l.15346 "FIFO 64 bytes" | READ |
 | 2 | Preamble uses FIFO space | With TX_AUTO_PREAMBLE the FIFO is filled with the preamble length, "software must consider this to not overrun" | same | SPRUH73 l.15514-15516 | READ |
 | 3 | TX L2 buffer | None: the feature list names an RX L2 (64 B) but only a TX L1 | TX L2 with XFR ID 40 | SPRUH73 l.14444-14451 | READ (absence in a feature list) |
 | 4 | ICSS_G_CFG (TX_L1_EN / TX_L2_EN) | No such register in the MII_RT table; the word "ICSS_G_CFG" does not occur in the manual | present | SPRUH73 Table 4-248 (l.24119-24139), grep of whole text | READ (absence) |

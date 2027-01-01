@@ -10,7 +10,10 @@ with an *availability time* (the push time for PRU data, the arrival time plus
 the 120 ns sync delay for forwarded data); the wire clock then drains one L1
 byte per byte time and records frames.
 
-Modelling decisions the TRM leaves open (all unverified on silicon):
+Modelling decisions the TRM leaves open (all unverified on silicon, except the
+ICSSG points listed in docs/device_capabilities.md, measured on an LP-AM243: the
+39-byte L1 depth for R30/R31 pushes with TX L2 off, and the underflow event of a
+TX_RESET that cuts a frame on the wire):
 
 * TX_EN rises at max(L1 non-empty, TX_ENABLE, IPG expiry, RX_DV + TX_START_DELAY)
   (the four dependencies of 6.4.11.2.4).  The RX_DV reference is the start of
@@ -144,6 +147,15 @@ class TxPath:
         return K.TX_L1_FIFO_BYTES_AM335X if self.older_part else K.TX_L1_FIFO_BYTES
 
     @property
+    def l1_push_capacity(self) -> int:
+        """Bytes TX L1 takes from R30/R31 pushes while TX L2 is off.  Measured on
+        an LP-AM243 (ICSSG): 39, not the 40 of the TRM.  The L2 stage, the direct
+        connection and the ICSSM parts keep ``l1_capacity`` (not measured)."""
+        if self.mii.family == "icssg" and not self.older_part:
+            return K.TX_L1_FIFO_BYTES_ICSSG
+        return self.l1_capacity
+
+    @property
     def l2_enabled(self) -> bool:
         if self.older_part:
             return False                  # no TX L2 stage, no ICSS_G_CFG
@@ -251,7 +263,8 @@ class TxPath:
         if is_byte:
             self.tx_eof_flag = False      # cleared "when new data is first loaded"
         if direct or not self.l2_enabled:
-            if is_byte and self.l1_bytes >= self.l1_capacity:
+            cap = self.l1_capacity if direct else self.l1_push_capacity
+            if is_byte and self.l1_bytes >= cap:
                 self._overflow()
                 return False
             self.l1.append(item)
@@ -416,6 +429,11 @@ class TxPath:
         """TX_RESET (Table 6-144 bit 30): purge both FIFOs, clear overflow."""
         if self.cur is not None:
             self._finish(now, aborted=True)
+            if self.mii.family == "icssg" and not self.older_part:
+                # Measured on an LP-AM243: a TX_RESET that cuts a frame on the
+                # wire raises the TX underflow event; in idle it does not.
+                self.underflow_events += 1
+                self._event(K.EVENT_TX_UNDERFLOW)
         self.l1.clear()
         self.l2.clear()
         self.l1_bytes = self.l2_bytes = 0

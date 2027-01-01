@@ -75,9 +75,10 @@ def fifo_bytes(sim, port) -> int:
     return H.read_word(sim, H.MII_RT_CFG + TX_FIFO_LEVEL[port]) // 2
 
 
-def push(core, data: bytes, mask=0xFFFF, sim=None, port=None, limit=40):
+def push(core, data: bytes, mask=0xFFFF, sim=None, port=None, limit=39):
     """Firmware-style R30 push: two bytes with PUSH16, one with PUSH8.  With
-    *sim* the push waits on TX_FIFO_LEVEL so the 40-byte L1 does not overflow."""
+    *sim* the push waits on TX_FIFO_LEVEL so the L1 does not overflow (39 bytes
+    on an ICSSG part as measured, 40 on the others; 39 is safe on both)."""
     i = 0
     while i < len(data):
         chunk = data[i:i + 2]

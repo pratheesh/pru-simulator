@@ -208,3 +208,31 @@ def test_older_data_after_an_empty_end_starts_a_new_frame(sim_config):
     H.run(core, 3000)
     frames = sim.mii_rt.tx[port].frames
     assert len(frames) == 2 and frames[1].wire == second
+
+
+# --------------------------------------------------------------------------
+# The ICSSG measurements (39-byte TX L1, underflow event of a TX_RESET that cuts a
+# frame) must not leak into the older profile, also when the target is an ICSSG part.
+# --------------------------------------------------------------------------
+
+def test_older_profile_keeps_64_bytes_on_an_icssg_target(sim_config):
+    sim, core = make(sim_config, OLD, txcfg=T.AUTO_PRE, target="am243x")
+    T.push(core, body(56))
+    assert sim.intc.raised == [] and sim.mii_rt.tx[PORT_OF[0]].l1_bytes == 64
+    T.push(core, body(1))
+    assert sim.intc.raised == [T.OVERFLOW[PORT_OF[0]]]
+
+
+@pytest.mark.parametrize("profile,events", [(OLD, []), (NEW, [T.UNDERFLOW[PORT_OF[0]]])])
+def test_tx_reset_on_a_live_frame_on_an_icssg_target(sim_config, profile, events):
+    sim, core = make(sim_config, profile, txcfg=T.AUTO_PRE, target="am243x")
+    port = PORT_OF[0]
+    T.push(core, body(30))
+    H.write_word(sim, H.MII_RT_CFG + T.TXCFG[port], T.TX_ENABLE | T.AUTO_PRE | (0x40 << 16))
+    H.run(core, 280)
+    tx = sim.mii_rt.tx[port]
+    assert tx.cur is not None and tx.l1_bytes > 0 and sim.intc.raised == []
+    H.cmd(core, T.TX_RESET)
+    H.run(core, 100)
+    assert sim.intc.raised == events
+    assert tx.frames[0].aborted

@@ -205,7 +205,8 @@ class Simulator:
     """Orchestrates ICSSG cores sharing memory, XFR, and one IEP timer."""
 
     def __init__(self, config_path: str = "memory.cfg", *,
-                 mii_rx_profile: str = "default"):
+                 mii_rx_profile: str = "default",
+                 mii_tx_profile: str = "default"):
         """Build the simulator for *config_path*.
 
         ``mii_rx_profile`` ("default", "am335x" or "am437x") selects the MII
@@ -213,6 +214,9 @@ class Simulator:
         model only: the instruction set, memory map, constant table, XFR IDs
         and every other block stay those of the chosen target, so the result
         is a target with an older part's receive path, not that older part.
+        ``mii_tx_profile`` ("default" or "am335x") does the same for the MII
+        transmit path.  The two are independent settings; an older PRU-ICSS
+        takes both.
         """
         self.xfr = XFRBus()
         self.memory = self._load_memory(config_path)
@@ -340,7 +344,8 @@ class Simulator:
         # Every target (AM243x, AM64x, AM261x, AM263x, AM62x) gets it; AM62x
         # shares the ICSSM path with AM261x/AM263x.
         self.mii_rt = MiiRt("icssg" if self.capabilities.rtu else "icssm",
-                            intc=self.intc, rx_profile=mii_rx_profile)
+                            intc=self.intc, rx_profile=mii_rx_profile,
+                            tx_profile=mii_tx_profile)
         for region in self.mii_rt.regions():
             self.memory.add_region(region)
         for index, name in enumerate(core_order):

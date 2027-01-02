@@ -62,7 +62,7 @@ Status per processor:
 | Peripherals | UART | ❌ | ❌ | ❌ |
 | Peripherals | eCAP | ❌ | ❌ | ❌ |
 | Peripherals | IEP (Industrial Ethernet Peripheral: timer/compare/capture) | ✅ | ✅ | ✅ |
-| Peripherals | MII_RT / MII_G_RT (RGMII): receive half (R31, RX L1/L2); transmit half ❌ | ✅ | ✅ | ✅ (modelled from the manual, shared with AM261x, not measured; TI lists Ethernet on the AM62x PRUSS as unsupported) |
+| Peripherals | MII_RT / MII_G_RT (RGMII): receive (R31, RX L1/L2) and transmit (TX L1/L2, CRC, direct forward) | ✅ | ✅ | ✅ (modelled from the manual, shared with AM261x, not measured; TI lists Ethernet on the AM62x PRUSS as unsupported) |
 | Peripherals | MDIO | ❌ | ❌ | N/A |
 | Peripherals | SGMII | ❌ | N/A | N/A |
 | Peripherals | PWM | ❌ | N/A | N/A |
@@ -78,7 +78,7 @@ Status per processor:
 | GPO (Output) | Shift Out Mode | `R30` | Automatically serializes data written to the register over a clock pin | ❌ | ❌ | ❌ |
 | Interface | Peripheral IF Mode | Slice Hardware Co-processor | Industrial motor position encoder feedback (EnDAT, BiSS-C, Tamagawa) | ✅ | ✅ | N/A |
 | Interface | SD Mode | Internal SDFM Blocks | Connects to external Sigma-Delta ADCs for isolated current/voltage sensing | ✅ | ✅ | N/A |
-| Interface | MII / RGMII Mode | ICSSG Real-Time Ethernet Switch | Real-time industrial communication hardware layer (EtherCAT, PROFINET, EtherNet/IP) | ✅ receive only | ✅ receive only | ✅ receive only (same caveat as the MII_RT row) |
+| Interface | MII / RGMII Mode | ICSSG Real-Time Ethernet Switch | Real-time industrial communication hardware layer (EtherCAT, PROFINET, EtherNet/IP) | ✅ receive and transmit | ✅ receive and transmit | ✅ receive and transmit (same caveat as the MII_RT row) |
 
 
 ## Requirements

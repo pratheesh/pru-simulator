@@ -10,6 +10,7 @@ Tests that pin behaviour the model already had before this work are named
 ``test_pin_*``; they pass on the starting commit.  Every other test fails there.
 """
 
+import importlib
 import struct
 import zlib
 
@@ -251,7 +252,11 @@ def test_no_unsupported_mii_rt_is_left():
     import mii_rt
     from core.device_capabilities import DeviceCapabilities
     assert not hasattr(mii_rt, "UnsupportedMiiRt")
-    assert not hasattr(mii_rt, "MiiRtUnsupportedError")
+    # MiiRtUnsupportedError belongs to the transmit half (TX features that are not
+    # modelled). No receive module may use it.
+    for name in ("constants", "intc", "l2", "port", "registers", "rx_path"):
+        module = importlib.import_module(f"mii_rt.{name}")
+        assert not hasattr(module, "MiiRtUnsupportedError"), name
     assert "mii_rx" not in DeviceCapabilities.__dataclass_fields__
 
 
